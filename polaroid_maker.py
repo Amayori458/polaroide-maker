@@ -31,6 +31,7 @@ import sys
 import tempfile
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, colorchooser, messagebox, scrolledtext
 
@@ -880,6 +881,22 @@ def contar(n, unidade):
     return f"{n} {unidade if n != 1 else unidade[:-1]}"  # fotos / folhas
 
 
+def texto_andamento(feitas, total, segundos):
+    """"12 de 80, faltam cerca de 3 minutos": a conta usa so' o ritmo real
+    deste lote, entao antes da segunda pronta nao arrisca tempo nenhum."""
+    texto = f"{feitas} de {total}"
+    if feitas < 2 or feitas >= total:
+        return texto
+    falta = segundos / feitas * (total - feitas)
+    if falta < 60:
+        return f"{texto}, falta menos de 1 minuto"
+    minutos = round(falta / 60)
+    if minutos < 60:
+        return f"{texto}, " + ("falta cerca de 1 minuto" if minutos == 1 else f"faltam cerca de {minutos} minutos")
+    horas, minutos = divmod(minutos, 60)
+    return f"{texto}, faltam cerca de {horas}h{minutos:02d}"
+
+
 def texto_final(r):
     """Titulo e texto do aviso de fim do lote."""
     unidade, falhas = r["unidade"], r["falhas"]
@@ -1329,6 +1346,8 @@ class PolaroidApp:
 
         self.progress = ttk.Progressbar(left_col, mode="determinate", style="Accent.Horizontal.TProgressbar")
         self.progress.pack(fill="x", padx=8, pady=(10, 0))
+        self.progress_label = ttk.Label(left_col, text="", style="Muted.TLabel")
+        self.progress_label.pack(anchor="w", padx=8, pady=(2, 0))
 
         # ---- Coluna direita: abas ----
         notebook = ttk.Notebook(right_col)
@@ -2198,13 +2217,18 @@ class PolaroidApp:
         lote["unidade"] = "folhas" if "mask" in lote and len(lote["mask"]["slots"]) > 1 else "fotos"
         lote["feitas"] = 0
         self._lote = lote
-        self.process_btn.configure(text="Processando…")
+        lote["inicio"] = time.monotonic()
+        # durante o lote o mesmo botao cancela
+        self.process_btn.configure(state="normal", text="Cancelar", command=self._cancelar_lote)
         self.progress.configure(value=0, maximum=len(lote["nomes"]))
+        self.progress_label.configure(text=texto_andamento(0, len(lote["nomes"]), 0))
         self._em_segundo_plano(self._process_worker, lote)
 
     def _lote_andou(self, feitas, total):
         if self._lote is not None:
             self._lote["feitas"] = feitas
+            self.progress_label.configure(
+                text=texto_andamento(feitas, total, time.monotonic() - self._lote["inicio"]))
         self.progress.configure(maximum=total, value=feitas)
 
     def _lote_terminado(self, resumo):
@@ -2223,6 +2247,11 @@ class PolaroidApp:
         faltam = len(lote["nomes"]) - lote["feitas"]
         verbo = "falta" if faltam == 1 else "faltam"
         return messagebox.askyesno("Parar?", f"Ainda {verbo} {contar(faltam, lote['unidade'])}. Parar?", default="no")
+
+    def _cancelar_lote(self):
+        # pergunta antes: um clique duplo em "Processar pasta" cairia aqui
+        if self._lote is not None and self._confirmar_parada() and self._lote is not None:
+            self._parar_lote()
 
     def _parar_lote(self):
         """Pede pra parar: a foto atual termina de ser gravada."""
@@ -2248,7 +2277,7 @@ class PolaroidApp:
     def _liberar_processar(self):
         self._processando = False
         self._lote = None
-        self.process_btn.configure(state="normal", text="Processar pasta")
+        self.process_btn.configure(state="normal", text="Processar pasta", command=self._start_processing)
 
     def _escolher_destino(self, lote):
         """Pergunta o que fazer quando a saida e' a propria entrada ou ja tem
