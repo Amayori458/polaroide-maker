@@ -24,6 +24,7 @@ Como usar:
 """
 
 import errno
+import json
 import math
 import os
 import re
@@ -103,6 +104,14 @@ PRESET_GRIDS = {
     ),
 }
 
+# Campos de medida lembrados de uma vez pra outra (nome da variavel em PolaroidApp)
+CAMPOS_LEMBRADOS = (
+    "total_w", "total_h", "photo_w", "photo_h",
+    "grid_sheet_w", "grid_sheet_h", "grid_cols", "grid_rows", "grid_photo_w", "grid_photo_h",
+    "grid_border", "grid_gap", "grid_margin", "grid_guide_width",
+)
+LADOS = {"left": "esquerda", "right": "direita", "top": "topo", "bottom": "baixo"}
+
 # ------------------------------------------------------------- visual ----
 # Paleta extraida da logo da LAB Albuns (Y:\Matheus Oliveira\Site\logo)
 ACCENT = "#8A5229"        # marrom medio (texto "ALBUNS" / corpo do livro)
@@ -169,6 +178,61 @@ def erro_inteiro(text):
     if not math.isfinite(valor) or valor != int(valor) or valor < 1:
         return "Use um número inteiro. Ex.: 3"
     return ""
+
+
+# ------------------------------------------------- ultima configuracao ----
+def caminho_config():
+    """Fica na pasta do usuario do Windows: o .exe pode estar numa pasta de
+    rede, usada por mais de uma pessoa."""
+    base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "PolaroidMaker", "config.json")
+
+
+def config_valida(dados):
+    """Fica so' com o que faz sentido: arquivo velho, estragado ou mexido na
+    mao nunca impede o programa de abrir."""
+    if not isinstance(dados, dict):
+        return {}
+
+    def e_cor(v):
+        return isinstance(v, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", v) is not None
+
+    regras = {
+        "mode": lambda v: v in ("manual", "mask", "grid"),
+        "fit_mode": lambda v: v in ("cover", "contain"),
+        # angulo fixo (90/180/270) e' de uma pasta so': nao volta sozinho
+        "rotate_deg": lambda v: v in ("auto", "0"),
+        "thick_side": lambda v: v in tuple(LADOS),
+        "guide_color": e_cor,
+        "marks": lambda v: isinstance(v, bool),
+        "outer_lines": lambda v: isinstance(v, bool),
+        "mask_path": lambda v: isinstance(v, str),
+        "out_dir": lambda v: isinstance(v, str),
+    }
+    config = {k: dados[k] for k, vale in regras.items() if k in dados and vale(dados[k])}
+    medidas = dados.get("medidas")
+    if isinstance(medidas, dict):
+        config["medidas"] = {k: v for k, v in medidas.items() if k in CAMPOS_LEMBRADOS and isinstance(v, str)}
+    return config
+
+
+def ler_config():
+    try:
+        with open(caminho_config(), encoding="utf-8") as f:
+            return config_valida(json.load(f))
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def gravar_config(config):
+    caminho = caminho_config()
+    try:
+        os.makedirs(os.path.dirname(caminho), exist_ok=True)
+        with open(caminho + ".parcial", "w", encoding="utf-8") as f:
+            json.dump(config, f, ensure_ascii=False, indent=1)
+        os.replace(caminho + ".parcial", caminho)
+    except OSError:
+        pass  # so' deixa de lembrar; nao atrapalha o trabalho
 
 
 def cm_to_px(cm, dpi):
@@ -974,7 +1038,7 @@ class PolaroidApp:
         self._setup_style()
         self._set_window_icon()
         self._build_ui()
-        self._on_mode_change()
+        self._restaurar_config(ler_config())
         root.protocol("WM_DELETE_WINDOW", self._ao_fechar)
         self.root.after(100, self._poll_queue)
 
@@ -1647,6 +1711,53 @@ class PolaroidApp:
             pass
         self.root.after(100, self._poll_queue)
 
+    # ------------------------------------------- ultima configuracao ----
+    def _guardar_config(self):
+        """Guarda moldura, medidas e pasta de saida pra proxima abertura. A cor
+        da borda, o angulo fixo e as fotos giradas sao de cada pedido: nao
+        ficam."""
+        lado = self.thick_side.get()
+        medidas = {}
+        for nome in CAMPOS_LEMBRADOS:
+            campo = self._campos[str(getattr(self, nome))]
+            valor = campo["var"].get()
+            if not campo["conferir"](valor):  # medida invalida nao e' lembrada
+                medidas[nome] = valor
+        config = dict(
+            mode=self.mode.get(), fit_mode=self.fit_mode.get(), rotate_deg=self.rotate_deg.get(),
+            thick_side={v: k for k, v in LADOS.items()}.get(lado, lado),
+            guide_color=self.grid_guide_color, marks=self._marcas["grid"],
+            outer_lines=self.grid_outer_lines.get(), out_dir=self.out_dir.get().strip(), medidas=medidas,
+        )
+        if self.mask_base is not None:
+            config["mask_path"] = self.mask_base["path"]
+        gravar_config(config_valida(config))
+
+    def _restaurar_config(self, config):
+        """Abre com a ultima configuracao usada (vazia na primeira vez)."""
+        for nome, valor in config.get("medidas", {}).items():
+            var = getattr(self, nome)
+            if not self._campos[str(var)]["conferir"](valor):
+                var.set(valor)
+        self.thick_side.set(config.get("thick_side", self.thick_side.get()))
+        self.grid_guide_color = config.get("guide_color", self.grid_guide_color)
+        self.grid_guide_swatch.configure(bg=self.grid_guide_color)
+        self._marcas["grid"] = config.get("marks", False)
+        self.grid_outer_lines.set(config.get("outer_lines", True))
+        self.out_dir.set(config.get("out_dir", ""))
+        self.mask_path.set(config.get("mask_path", ""))
+        self.mode.set(config.get("mode", "manual"))
+        self._on_mode_change()
+        if self.mode.get() == "mask":
+            if self.mask_path.get():
+                self._load_mask()  # ja traz o encaixe e a rotacao desse PSD
+        else:
+            # o atalho escolhido (ex: BOLA) pode ter encaixe diferente do padrao do tipo
+            self.fit_mode.set(config.get("fit_mode", self.fit_mode.get()))
+            self.rotate_deg.set(config.get("rotate_deg", self.rotate_deg.get()))
+            self._recalc(preview=True, rebuild_gallery=True)
+        self._conferir_saida()
+
     def _alternar_mais_opcoes(self):
         if self.mais_frame.winfo_manager():
             self.mais_frame.pack_forget()
@@ -1939,7 +2050,7 @@ class PolaroidApp:
         diff_h = total_h - photo_h
         axis = "horizontal" if diff_w >= diff_h else "vertical"
         options = ["left", "right"] if axis == "horizontal" else ["top", "bottom"]
-        labels = {"left": "esquerda", "right": "direita", "top": "topo", "bottom": "baixo"}
+        labels = LADOS
 
         current = self.thick_side.get()
         # o combobox escreve o rotulo em portugues na mesma variavel; sem isso
@@ -2253,6 +2364,7 @@ class PolaroidApp:
         if not seguir:
             self._liberar_processar()
             return
+        self._guardar_config()
         lote["parar"] = threading.Event()
         lote["unidade"] = "folhas" if "mask" in lote and len(lote["mask"]["slots"]) > 1 else "fotos"
         lote["feitas"] = 0
@@ -2312,6 +2424,7 @@ class PolaroidApp:
 
     def _fechar(self):
         self._fechada = True
+        self._guardar_config()
         self.root.destroy()
 
     def _liberar_processar(self):

@@ -172,6 +172,11 @@ sobrarem em branco.
    quantas já foram e quanto tempo falta. No fim, o aviso mostra quais fotos falharam e por quê. Fechar a janela no
    meio pergunta antes e termina a foto atual.
 
+O programa abre com o último tipo de moldura, as últimas medidas e a última
+pasta de saída (guardados em `%APPDATA%\PolaroidMaker\config.json`; apagar o
+arquivo volta ao padrão). Cor da borda, ângulo fixo de rotação e fotos giradas
+uma a uma são de cada pedido e não ficam guardados.
+
 A tela é dividida em abas do lado direito:
 
 - **Prévia**: como fica a primeira foto (ou a primeira folha, no modo com
