@@ -23,6 +23,7 @@ Como usar:
     5. Clique em "Processar pasta".
 """
 
+import errno
 import math
 import os
 import re
@@ -33,7 +34,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, colorchooser, messagebox, scrolledtext
 
-from PIL import Image, ImageTk, ImageDraw, ImageColor
+from PIL import Image, ImageTk, ImageDraw, ImageColor, UnidentifiedImageError
 
 try:
     import numpy as np
@@ -134,7 +135,7 @@ def parse_float(text):
 
 
 # conferencia dos campos de medida: o texto do aviso ja traz um exemplo certo
-MEDIDA_MAXIMA_CM = 200  # acima disso e' erro de digitacao (1015 em vez de 10,15)
+MEDIDA_MAXIMA_CM = 120  # acima disso e' erro de digitacao (1015 em vez de 10,15)
 
 
 def erro_medida(text, minimo_zero=False):
@@ -808,6 +809,97 @@ def erro_pasta_saida(out_d, criar=False):
     return ""
 
 
+# ---------------------------------------------------- lote: uma saida ----
+def motivo_da_falha(e):
+    """Motivo em portugues simples, pro aviso final e pro Log."""
+    if isinstance(e, UnidentifiedImageError):
+        return "não é uma imagem válida ou está estragada"
+    if isinstance(e, FileNotFoundError):
+        return "não está mais na pasta (ou a rede caiu)"
+    if isinstance(e, PermissionError):
+        return "sem permissão, ou o arquivo está aberto em outro programa"
+    if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+        return "acabou o espaço no disco"
+    if "truncated" in str(e):
+        return "arquivo incompleto"
+    return str(e) or type(e).__name__
+
+
+def fotos_com_erro(in_d, nomes):
+    """Descobre quais fotos de uma folha que falhou nao abrem."""
+    ruins = []
+    for nome in nomes:
+        try:
+            load_photo(os.path.join(in_d, nome))
+        except Exception as e:
+            ruins.append((nome, motivo_da_falha(e)))
+    return ruins
+
+
+def montar_saida(lote, grupo):
+    """Monta, em tamanho de impressao, a imagem de uma foto (ou de uma folha,
+    com as fotos de `grupo`). Devolve a imagem e o detalhe pro Log."""
+    srcs = [os.path.join(lote["in_d"], name) for name in grupo]
+    rotations = [lote["rotations"].get(name, lote["rotate_deg"]) for name in grupo]
+    if "params" in lote:
+        p = lote["params"]
+        return make_polaroid(
+            srcs[0], p["total_w_px"], p["total_h_px"], p["photo_w_px"], p["photo_h_px"],
+            p["left_px"], p["top_px"], p["bg_color"], rotations[0], p["fit_mode"],
+        ), ""
+    # se o ultimo grupo sobrar incompleto (menos fotos que janelas), a grade
+    # e' remontada so com as fotos que sobraram -- empilhadas (uma coluna,
+    # uma embaixo da outra) preenchendo a folha toda, sem sobrar metade em
+    # branco.
+    mask = lote["mask"]
+    group_mask = regenerate_grid_for_count(mask, len(grupo))
+    faltando = len(group_mask["slots"]) - len(grupo)
+    canvas = render_mask(srcs, group_mask, rotations=rotations, fit_mode=lote["fit_mode"], bg_color=lote["bg_color"])
+    extra = f" ({faltando} espaco(s) em branco)" if faltando else ""
+    remontada = " [grade remontada pra caber sem sobrar espaco]" if group_mask is not mask else ""
+    return canvas, extra + remontada
+
+
+def salvar_jpeg(canvas, dst):
+    """Grava num arquivo temporario e so' troca no fim: se algo parar no
+    meio, nunca fica imagem pela metade nem se perde a antiga."""
+    parcial = dst + ".parcial"
+    try:
+        # todo projeto e' exportado em 300 dpi, sempre (nao usa o dpi do PSD)
+        canvas.save(parcial, "JPEG", quality=95, dpi=(EXPORT_DPI, EXPORT_DPI))
+        os.replace(parcial, dst)
+    except BaseException:
+        try:
+            os.remove(parcial)
+        except OSError:
+            pass
+        raise
+
+
+def contar(n, unidade):
+    return f"{n} {unidade if n != 1 else unidade[:-1]}"  # fotos / folhas
+
+
+def texto_final(r):
+    """Titulo e texto do aviso de fim do lote."""
+    unidade, falhas = r["unidade"], r["falhas"]
+    prontas = "pronta" if r["ok"] == 1 else "prontas"
+    if r["parou"]:
+        titulo, texto = "Parado", f"Você parou antes do fim: {r['ok']} de {contar(r['total'], unidade)} {prontas}."
+    else:
+        titulo, texto = "Concluido", f"{contar(r['ok'], unidade)} {prontas}."
+    if unidade == "folhas":
+        texto += f" ({contar(r['n_fotos'], 'fotos')} na pasta, até {r['por_folha']} por folha)"
+    if falhas:
+        if not r["parou"]:
+            titulo = "Terminou com falhas"
+        texto += f"\n\n{contar(len(falhas), unidade)} com falha:"
+        texto += "".join(f"\n- {item}: {motivo}" for item, motivo in falhas[:10])
+        if len(falhas) > 10:
+            texto += f"\n... e mais {len(falhas) - 10}. A lista completa está na aba Log."
+    return titulo, f"{texto}\n\nSalvas em: {r['out_d']}"
+
+
 def fast_crop_thumb(image_path, rotate_deg, target_w, target_h, max_dim=170,
                      fit_mode="cover", bg_color=(255, 255, 255)):
     """Versao rapida do fit_photo pra miniaturas: encolhe o alvo pro
@@ -846,6 +938,14 @@ class PolaroidApp:
         self._previa_pendente = None  # pedido que chegou enquanto outra previa era montada
         self._carregando_mascara = False
         self._processando = False
+        self._lote = None  # lote em andamento
+        self._fechar_no_fim = False
+        self._fechada = False
+        self._galeria_num = 0  # numero da ultima geracao de miniaturas
+        self._galeria_alvo = None
+        self._medida_timer = None
+        self._marcas = {"mask": False, "grid": False}  # reforco das linhas, um por tipo
+        self._previa_aviso = ""
         self._current_margins = None  # margens do modo manual (None = medidas invalidas)
         self._saida_num = 0  # numero da ultima conferencia da pasta de saida
         self._campos = {}  # nome do campo -> como conferir e onde mostrar o aviso
@@ -854,7 +954,7 @@ class PolaroidApp:
         self._set_window_icon()
         self._build_ui()
         self._on_mode_change()
-        self._recalc(preview=False)
+        root.protocol("WM_DELETE_WINDOW", self._ao_fechar)
         self.root.after(100, self._poll_queue)
 
     def _set_window_icon(self):
@@ -994,7 +1094,7 @@ class PolaroidApp:
             values=["auto", "0", "90", "180", "270"],
         )
         rotate_combo.pack(anchor="w", padx=8, pady=(0, 8))
-        rotate_combo.bind("<<ComboboxSelected>>", lambda e: self._recalc(preview=True))
+        rotate_combo.bind("<<ComboboxSelected>>", lambda e: self._recalc(preview=True, rebuild_gallery=True))
 
         ttk.Label(
             rotate_box,
@@ -1075,7 +1175,7 @@ class PolaroidApp:
         self.margins_label.pack(padx=8, pady=(0, 8), anchor="w")
 
         for entry_var in (self.total_w, self.total_h, self.photo_w, self.photo_h):
-            entry_var.trace_add("write", lambda *a: self._recalc())
+            entry_var.trace_add("write", lambda *a: self._medida_mudou())
 
         # ---- Modo mascara: container ----
         self.mask_frame = ttk.Frame(left_col)
@@ -1215,7 +1315,7 @@ class PolaroidApp:
         for entry_var in (self.grid_sheet_w, self.grid_sheet_h, self.grid_cols, self.grid_rows,
                           self.grid_photo_w, self.grid_photo_h, self.grid_border, self.grid_gap,
                           self.grid_margin, self.grid_guide_width):
-            entry_var.trace_add("write", lambda *a: self._recalc())
+            entry_var.trace_add("write", lambda *a: self._medida_mudou())
 
         # ---- Acoes ----
         actions = ttk.Frame(left_col)
@@ -1470,25 +1570,26 @@ class PolaroidApp:
                     self.log_text.see("end")
                     self.log_text.configure(state="disabled")
                 elif kind == "progress":
-                    i, total = payload
-                    self.progress.configure(maximum=total, value=i)
+                    self._lote_andou(*payload)
                 elif kind == "done":
-                    self._liberar_processar()
-                    messagebox.showinfo("Concluido", payload[0])
+                    self.root.after_idle(self._lote_terminado, *payload)
                 elif kind == "gallery_thumb":
-                    name, pil_img = payload
+                    num, name, deg, pil_img = payload
                     widget = self.gallery_widgets.get(name)
-                    if widget is not None:
+                    # so' vale se a galeria e a rotacao da foto ainda forem as mesmas
+                    if num == self._galeria_num and widget is not None and deg == self._rotation_for(name):
                         photo = ImageTk.PhotoImage(pil_img)
                         widget.configure(image=photo, text="")
                         widget.image = photo
                 elif kind == "gallery_error":
-                    name, msg = payload
+                    num, name, msg = payload
                     widget = self.gallery_widgets.get(name)
-                    if widget is not None:
+                    if num == self._galeria_num and widget is not None:
                         widget.configure(text="erro ao ler", image="")
                 elif kind == "gallery_status":
-                    self.gallery_status.configure(text=payload[0])
+                    num, texto = payload
+                    if num == self._galeria_num:
+                        self.gallery_status.configure(text=texto)
                 elif kind == "girada":
                     self._foto_girada(*payload)
                 elif kind == "previa":
@@ -1520,7 +1621,9 @@ class PolaroidApp:
             self.rotate_deg.set("0")
         elif mode == "mask":
             self.mask_frame.pack(fill="x")
+            self._usar_mascara()
         else:
+            self._mostrar_marcas("grid")
             self.grid_frame.pack(fill="x")
             # folha com varias fotos: nunca corta ninguem por padrao
             self.fit_mode.set("contain")
@@ -1577,39 +1680,23 @@ class PolaroidApp:
         for btn in self.mask_btns:
             btn.configure(state="normal")
         self.load_btn.configure(text="Carregar mascara")
-        if self.mode.get() != "mask":
-            # trocou de tipo de moldura enquanto o PSD abria: nao mexe na grade
-            self.mask_info_label.configure(text="Nenhuma mascara carregada.")
-            return
-        if erro is not None:
-            self.mask_data = None
-            self.mask_base = None
+        em_uso = self.mode.get() == "mask"  # pode ter trocado de tipo enquanto o PSD abria
+        self.mask_base = base
+        if base is None:
             self.mask_info_label.configure(text=f"Erro ao carregar: {erro}")
             self._log(f"Erro ao carregar mascara: {erro}")
-            self._recalc(preview=True)
+            if em_uso:
+                self._usar_mascara()
+                self._recalc(preview=True)
             return
-        self.mask_base = base
         # folha de ima (varias fotos e linhas de corte no PSD): o reforco
         # escuro dos encontros ja vem ligado
         xs, ys = base.get("art_lines", ([], []))
-        self._marks_guard = True
-        self.grid_marks.set(len(xs) >= 2 and len(ys) >= 2)
-        self._marks_guard = False
-        self._apply_mask_marks()
+        self._marcas["mask"] = len(xs) >= 2 and len(ys) >= 2
 
-        # fotos em pe' (retrato) colocadas numa mascara de polaroide
-        # precisam girar 270 pra encaixar certo (convencao dos gabaritos
-        # desse produto); fotos deitadas (paisagem) ficam retas -- por
-        # isso o padrao e' "automatica", avaliando cada foto sozinha
-        self.rotate_deg.set("auto")
-        self.photo_rotations = {}
-
-        cw, ch = self.mask_data["canvas_size"]
-        dpi = self.mask_data["dpi"]
-        slots = self.mask_data["slots"]
-        # polaroide avulsa (1 foto por moldura): preenche e corta, como uma
-        # polaroide de verdade. Folha com varias fotos: nunca corta ninguem.
-        self.fit_mode.set("cover" if len(slots) == 1 else "contain")
+        cw, ch = base["canvas_size"]
+        dpi = base["dpi"]
+        slots = base["slots"]
         l, t, r, b = slots[0]
         win_w, win_h = r - l, b - t
         slots_line = (
@@ -1626,18 +1713,47 @@ class PolaroidApp:
             )
         )
         self._log(f"Mascara carregada: {os.path.basename(path)} ({len(slots)} slot(s))")
-        self._recalc(preview=True, rebuild_gallery=True)
+        if em_uso:
+            self.photo_rotations = {}
+            self._usar_mascara()
+            self._recalc(preview=True, rebuild_gallery=True)
+
+    def _usar_mascara(self):
+        """Poe em uso o PSD carregado (ou nenhum: ai' o processamento fica
+        bloqueado). A grade simples nunca vale no modo mascara."""
+        self._mostrar_marcas("mask")
+        self._apply_mask_marks()
+        if self.mask_data is None:
+            return
+        # fotos em pe' (retrato) colocadas numa mascara de polaroide
+        # precisam girar 270 pra encaixar certo (convencao dos gabaritos
+        # desse produto); fotos deitadas (paisagem) ficam retas -- por
+        # isso o padrao e' "automatica", avaliando cada foto sozinha
+        self.rotate_deg.set("auto")
+        # polaroide avulsa (1 foto por moldura): preenche e corta, como uma
+        # polaroide de verdade. Folha com varias fotos: nunca corta ninguem.
+        self.fit_mode.set("cover" if len(self.mask_data["slots"]) == 1 else "contain")
+
+    def _mostrar_marcas(self, modo):
+        """A caixinha do reforco e' a mesma na mascara e na grade, mas cada
+        tipo lembra a sua escolha."""
+        self._marks_guard = True
+        self.grid_marks.set(self._marcas[modo])
+        self._marks_guard = False
 
     def _apply_mask_marks(self):
         """Monta self.mask_data a partir do PSD carregado, com ou sem o
         reforco escuro nos encontros das linhas de corte."""
         if self.mask_base is None:
+            self.mask_data = None
             return
         self.mask_data = with_cut_marks(self.mask_base) if self.grid_marks.get() else self.mask_base
 
     def _on_marks_toggle(self):
         if getattr(self, "_marks_guard", False):
             return
+        if self.mode.get() in self._marcas:
+            self._marcas[self.mode.get()] = self.grid_marks.get()
         if self.mode.get() == "mask":
             self._apply_mask_marks()
         self._recalc(preview=True)
@@ -1727,23 +1843,40 @@ class PolaroidApp:
             fit_mode=self.fit_mode.get(),
         )
 
+    def _medida_mudou(self):
+        """Digitou uma medida: a previa se atualiza sozinha meio segundo
+        depois de parar de digitar; ate' la', diz que esta desatualizada."""
+        self._cancelar_medida()
+        self._medida_timer = self.root.after(500, self._aplicar_medida)
+        self._previa_aviso = "Prévia desatualizada"
+        self._mostrar_estado_previa()
+
+    def _cancelar_medida(self):
+        if self._medida_timer is not None:
+            self.root.after_cancel(self._medida_timer)
+            self._medida_timer = None
+
+    def _aplicar_medida(self):
+        self._medida_timer = None
+        self._recalc(preview=True)
+        # as miniaturas so' dependem do tamanho da janela da foto
+        if self._thumb_target_size() not in (None, self._galeria_alvo):
+            self._build_gallery()
+
     def _recalc(self, preview=False, rebuild_gallery=False):
+        if preview and rebuild_gallery:
+            self._cancelar_medida()  # ja vai atualizar tudo agora
         mode = self.mode.get()
         if mode == "grid":
             self._rebuild_grid_mask()
-            if preview:
-                self._update_preview()
-            if rebuild_gallery:
-                self._build_gallery()
-            return
+        elif mode == "manual":
+            self._calcular_margens()
+        if preview:
+            self._update_preview()
+        if rebuild_gallery:
+            self._build_gallery()
 
-        if mode == "mask":
-            if preview:
-                self._update_preview()
-            if rebuild_gallery:
-                self._build_gallery()
-            return
-
+    def _calcular_margens(self):
         self._current_margins = None  # so' volta a valer com as medidas certas
         if not self._campos_validos():
             self.margins_label.configure(text="Confira as medidas acima.", style="Erro.TLabel")
@@ -1757,6 +1890,9 @@ class PolaroidApp:
         labels = {"left": "esquerda", "right": "direita", "top": "topo", "bottom": "baixo"}
 
         current = self.thick_side.get()
+        # o combobox escreve o rotulo em portugues na mesma variavel; sem isso
+        # todo recalculo voltava a borda grossa pro lado padrao
+        current = {v: k for k, v in labels.items()}.get(current, current)
         if current not in options:
             current = options[1]
             self.thick_side.set(current)
@@ -1781,11 +1917,6 @@ class PolaroidApp:
             )
         )
         self._current_margins = (left, top, right, bottom)
-
-        if preview:
-            self._update_preview()
-        if rebuild_gallery:
-            self._build_gallery()
 
     def _on_thick_change(self, event):
         label = self.thick_combo.get()
@@ -1818,13 +1949,18 @@ class PolaroidApp:
         if self.mode.get() != "manual":
             mask = self.mask_data
             if mask is None:
-                self.preview_canvas.delete("all")
+                if self.mode.get() == "mask":
+                    self.preview_canvas.delete("all")
+                    self._previa_aviso = "Nenhuma máscara carregada"
+                else:
+                    self._previa_aviso = "Prévia desatualizada: confira as medidas"
                 self._mostrar_estado_previa()
                 return
         else:
             try:
                 params = self._params_manual()
             except ValueError:
+                self._previa_aviso = "Prévia desatualizada: confira as medidas"
                 self._mostrar_estado_previa()
                 return
 
@@ -1861,21 +1997,24 @@ class PolaroidApp:
             return
         if erro is not None:
             self._log(f"Erro na previa: {erro}")
-            self._mostrar_estado_previa("Erro na prévia (veja a aba Log)")
+            self._previa_aviso = "Erro na prévia (veja a aba Log)"
+            self._mostrar_estado_previa()
             return
         cw, ch = self._tamanho_previa()
         self.preview_photo = ImageTk.PhotoImage(img)
         self.preview_canvas.delete("all")
         self.preview_canvas.create_image(cw // 2, ch // 2, image=self.preview_photo)
+        if self._medida_timer is None:
+            self._previa_aviso = ""
         self._mostrar_estado_previa()
 
-    def _mostrar_estado_previa(self, texto=""):
+    def _mostrar_estado_previa(self):
         if self._previa_ocupada:
             self.update_btn.configure(state="disabled", text="Atualizando…")
             self.preview_status.configure(text="Atualizando…")
         else:
             self.update_btn.configure(state="normal", text="Atualizar previa e galeria")
-            self.preview_status.configure(text=texto)
+            self.preview_status.configure(text=self._previa_aviso)
 
     # ------------------------------------------------------- galeria ----
     def _thumb_target_size(self):
@@ -1893,6 +2032,7 @@ class PolaroidApp:
         return (cm_to_px(photo_w, dpi), cm_to_px(photo_h, dpi))
 
     def _build_gallery(self):
+        self._galeria_num += 1  # a geracao anterior para e o que ela ja mandou e' descartado
         for widget in self.gallery_inner.winfo_children():
             widget.destroy()
         self.gallery_widgets = {}
@@ -1904,7 +2044,7 @@ class PolaroidApp:
             self.gallery_status.configure(text="")
             return
 
-        target = self._thumb_target_size()
+        target = self._galeria_alvo = self._thumb_target_size()
         cols = 5
         for idx, name in enumerate(files):
             r, c = divmod(idx, cols)
@@ -1927,23 +2067,21 @@ class PolaroidApp:
         default_rotate = self._read_rotate()
         fit_mode = self.fit_mode.get()
         bg_color = self.bg_color
-        thread = threading.Thread(
-            target=self._gallery_worker,
-            args=(d, files, rotations, default_rotate, target, fit_mode, bg_color),
-            daemon=True,
-        )
-        thread.start()
+        self._em_segundo_plano(
+            self._gallery_worker, self._galeria_num, d, files, rotations, default_rotate, target, fit_mode, bg_color)
 
-    def _gallery_worker(self, d, files, rotations, default_rotate, target, fit_mode, bg_color):
+    def _gallery_worker(self, num, d, files, rotations, default_rotate, target, fit_mode, bg_color):
         for name in files:
+            if num != self._galeria_num:
+                return  # ja existe uma geracao mais nova
             path = os.path.join(d, name)
             deg = rotations.get(name, default_rotate)
             try:
                 img = montar_miniatura(path, deg, target, fit_mode, bg_color)
-                self.log_queue.put(("gallery_thumb", name, img))
+                self.log_queue.put(("gallery_thumb", num, name, deg, img))
             except Exception as e:
-                self.log_queue.put(("gallery_error", name, str(e)))
-        self.log_queue.put(("gallery_status", f"{len(files)} fotos"))
+                self.log_queue.put(("gallery_error", num, name, str(e)))
+        self.log_queue.put(("gallery_status", num, f"{len(files)} fotos"))
 
     def _rotate_gallery_photo(self, name, label_widget, button):
         path = os.path.join(self.in_dir.get(), name)
@@ -1989,6 +2127,7 @@ class PolaroidApp:
         if not out_d:
             messagebox.showerror("Erro", "Escolha uma pasta de saida.")
             return
+        self._recalc()  # pega o que acabou de ser digitado
         if not self._conferir_medidas():
             messagebox.showerror("Confira as medidas", "Há medida inválida. O aviso está ao lado do campo.")
             return
@@ -2017,7 +2156,7 @@ class PolaroidApp:
     def _motivo_sem_mascara(self):
         if self.mode.get() == "grid":
             return str(self.grid_info_label.cget("text"))
-        return "Carregue uma mascara (ou ajuste a grade) antes de processar."
+        return "Nenhuma máscara carregada. Escolha um PSD e carregue antes de processar."
 
     def _conferir_lote_worker(self, lote):
         """Olha as pastas antes de comecar (fora da linha da janela: na rede
@@ -2049,16 +2188,66 @@ class PolaroidApp:
             self._liberar_processar()
             messagebox.showerror("Erro", erro)
             return
-        if not self._escolher_destino(lote):
+        seguir = self._escolher_destino(lote)
+        if self._fechada:
+            return
+        if not seguir:
             self._liberar_processar()
             return
+        lote["parar"] = threading.Event()
+        lote["unidade"] = "folhas" if "mask" in lote and len(lote["mask"]["slots"]) > 1 else "fotos"
+        lote["feitas"] = 0
+        self._lote = lote
         self.process_btn.configure(text="Processando…")
         self.progress.configure(value=0, maximum=len(lote["nomes"]))
-        worker = self._process_worker_mask if "mask" in lote else self._process_worker_manual
-        self._em_segundo_plano(worker, lote)
+        self._em_segundo_plano(self._process_worker, lote)
+
+    def _lote_andou(self, feitas, total):
+        if self._lote is not None:
+            self._lote["feitas"] = feitas
+        self.progress.configure(maximum=total, value=feitas)
+
+    def _lote_terminado(self, resumo):
+        if self._fechar_no_fim:
+            self._fechar()
+            return
+        self._liberar_processar()
+        titulo, texto = texto_final(resumo)
+        if resumo["falhas"]:
+            messagebox.showwarning(titulo, texto)
+        else:
+            messagebox.showinfo(titulo, texto)
+
+    def _confirmar_parada(self):
+        lote = self._lote
+        faltam = len(lote["nomes"]) - lote["feitas"]
+        verbo = "falta" if faltam == 1 else "faltam"
+        return messagebox.askyesno("Parar?", f"Ainda {verbo} {contar(faltam, lote['unidade'])}. Parar?", default="no")
+
+    def _parar_lote(self):
+        """Pede pra parar: a foto atual termina de ser gravada."""
+        self._lote["parar"].set()
+        self.process_btn.configure(state="disabled", text="Terminando a atual…")
+
+    def _ao_fechar(self):
+        """X da janela: no meio de um lote pergunta antes e espera a foto
+        atual terminar, pra nao deixar imagem pela metade."""
+        if self._lote is not None:
+            if not self._confirmar_parada():
+                return
+            if self._lote is not None:  # pode ter terminado durante a pergunta
+                self._fechar_no_fim = True
+                self._parar_lote()
+                return
+        self._fechar()
+
+    def _fechar(self):
+        self._fechada = True
+        self.root.destroy()
 
     def _liberar_processar(self):
         self._processando = False
+        self._lote = None
         self.process_btn.configure(state="normal", text="Processar pasta")
 
     def _escolher_destino(self, lote):
@@ -2106,84 +2295,40 @@ class PolaroidApp:
         lote["out_d"] = destino
         return True
 
-    def _process_worker_manual(self, lote):
-        in_d, out_d, files, params = lote["in_d"], lote["out_d"], lote["files"], lote["params"]
-        rotations = lote["rotations"]
-        ok, failed = 0, 0
-        for i, (name, nome_final) in enumerate(zip(files, lote["nomes"]), start=1):
-            src = os.path.join(in_d, name)
-            dst = os.path.join(out_d, nome_final)
+    def _process_worker(self, lote):
+        """Monta e grava uma foto (ou uma folha) por vez, fora da linha da
+        janela. Para entre uma e outra quando lote["parar"] e' acionado."""
+        in_d, out_d, files, nomes = lote["in_d"], lote["out_d"], lote["files"], lote["nomes"]
+        n_slots = len(lote["mask"]["slots"]) if "mask" in lote else 1
+        ok, falhas, parou = 0, [], False
+        for i, nome_final in enumerate(nomes, start=1):
+            if lote["parar"].is_set():
+                parou = True
+                break
+            grupo = files[(i - 1) * n_slots:i * n_slots]
+            item = grupo[0] if n_slots == 1 else nome_final
             try:
-                canvas = make_polaroid(
-                    src, params["total_w_px"], params["total_h_px"],
-                    params["photo_w_px"], params["photo_h_px"],
-                    params["left_px"], params["top_px"], params["bg_color"],
-                    rotations.get(name, params["rotate_deg"]), params["fit_mode"],
-                )
-                canvas.save(dst, "JPEG", quality=95, dpi=(params["dpi"], params["dpi"]))
-                self._log(f"OK  - {name}")
+                canvas, detalhe = montar_saida(lote, grupo)
+                salvar_jpeg(canvas, os.path.join(out_d, nome_final))
+                if n_slots == 1:
+                    self._log(f"OK  - {item} -> {nome_final}")
+                else:
+                    self._log(f"OK  - {item} <- {', '.join(grupo)}{detalhe}")
                 ok += 1
             except Exception as e:
-                self._log(f"FALHA - {name}: {e}")
-                failed += 1
-            self.log_queue.put(("progress", i, len(files)))
+                motivo = motivo_da_falha(e)
+                if n_slots > 1:
+                    ruins = fotos_com_erro(in_d, grupo)
+                    if ruins:
+                        motivo = "por causa de " + "; ".join(f"{n} ({m})" for n, m in ruins)
+                self._log(f"FALHA - {item}: {motivo}")
+                falhas.append((item, motivo))
+            self.log_queue.put(("progress", i, len(nomes)))
 
-        self.log_queue.put(("done", f"{ok} fotos processadas, {failed} falharam.\nSalvas em: {out_d}"))
-
-    def _process_worker_mask(self, lote):
-        in_d, out_d, files, mask = lote["in_d"], lote["out_d"], lote["files"], lote["mask"]
-        rotations, rotate_deg = lote["rotations"], lote["rotate_deg"]
-        fit_mode, bg_color = lote["fit_mode"], lote["bg_color"]
-        dpi = EXPORT_DPI  # todo projeto e' exportado em 300 dpi, sempre (nao usa o dpi do PSD)
-        n_slots = len(mask["slots"])
-
-        if n_slots == 1:
-            ok, failed = 0, 0
-            for i, (name, nome_final) in enumerate(zip(files, lote["nomes"]), start=1):
-                src = os.path.join(in_d, name)
-                dst = os.path.join(out_d, nome_final)
-                try:
-                    canvas = render_mask([src], mask, rotations.get(name, rotate_deg),
-                                          fit_mode=fit_mode, bg_color=bg_color)
-                    canvas.save(dst, "JPEG", quality=95, dpi=(dpi, dpi))
-                    self._log(f"OK  - {name}")
-                    ok += 1
-                except Exception as e:
-                    self._log(f"FALHA - {name}: {e}")
-                    failed += 1
-                self.log_queue.put(("progress", i, len(files)))
-            self.log_queue.put(("done", f"{ok} fotos processadas, {failed} falharam.\nSalvas em: {out_d}"))
-            return
-
-        # varios slots por folha: agrupa as fotos em lotes e gera uma folha
-        # por lote. Se o ultimo lote sobrar incompleto (menos fotos que
-        # n_slots), a grade e' remontada so com as fotos que sobraram --
-        # empilhadas (uma coluna, uma embaixo da outra) preenchendo a
-        # folha toda, sem sobrar metade em branco.
-        groups = [files[i:i + n_slots] for i in range(0, len(files), n_slots)]
-        ok, failed = 0, 0
-        for i, group in enumerate(groups, start=1):
-            srcs = [os.path.join(in_d, name) for name in group]
-            group_rotations = [rotations.get(name, rotate_deg) for name in group]
-            dst = os.path.join(out_d, f"folha_{i:03d}.jpg")
-            try:
-                group_mask = regenerate_grid_for_count(mask, len(group))
-                faltando = len(group_mask["slots"]) - len(group)
-                canvas = render_mask(srcs, group_mask, rotations=group_rotations, fit_mode=fit_mode, bg_color=bg_color)
-                canvas.save(dst, "JPEG", quality=95, dpi=(dpi, dpi))
-                extra = f" ({faltando} espaco(s) em branco)" if faltando else ""
-                remontada = " [grade remontada pra caber sem sobrar espaco]" if group_mask is not mask else ""
-                self._log(f"OK  - folha_{i:03d}.jpg <- {', '.join(group)}{extra}{remontada}")
-                ok += 1
-            except Exception as e:
-                self._log(f"FALHA - folha_{i:03d}.jpg: {e}")
-                failed += 1
-            self.log_queue.put(("progress", i, len(groups)))
-
-        self.log_queue.put((
-            "done",
-            f"{ok} folha(s) geradas ({len(files)} fotos, {n_slots} por folha), {failed} falharam.\nSalvas em: {out_d}",
-        ))
+        self.log_queue.put(("done", dict(
+            ok=ok, falhas=falhas, parou=parou, total=len(nomes), unidade=lote["unidade"],
+            n_fotos=len(files), por_folha=n_slots, out_d=out_d,
+        )))
 
 
 def main():

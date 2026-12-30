@@ -165,8 +165,11 @@ sobrarem em branco.
 ### Em todos os modos
 
 7. **Atualizar prévia e galeria**: atualiza a aba "Prévia" (primeira foto/
-   folha) e reconstrói a aba "Todas as fotos".
-8. **Processar pasta**: roda em lote todas as fotos da pasta de entrada.
+   folha) e reconstrói a aba "Todas as fotos". Ao digitar uma medida ou
+   trocar a rotação, isso acontece sozinho.
+8. **Processar pasta**: roda em lote todas as fotos da pasta de entrada. No
+   fim, o aviso mostra quais fotos falharam e por quê. Fechar a janela no
+   meio pergunta antes e termina a foto atual.
 
 A tela é dividida em abas do lado direito:
 
