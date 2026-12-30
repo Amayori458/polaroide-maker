@@ -23,6 +23,7 @@ Como usar:
     5. Clique em "Processar pasta".
 """
 
+import math
 import os
 import sys
 import queue
@@ -208,7 +209,7 @@ ROTATE_TRANSPOSE = {90: Image.ROTATE_270, 180: Image.ROTATE_180, 270: Image.ROTA
 AUTO_ROTATE_PORTRAIT_DEG = 270  # graus aplicados a fotos em pe' no modo "automatica"
 
 
-def load_photo(image_path, rotate_deg=0):
+def load_photo(image_path, rotate_deg=0, rascunho=None):
     """Abre a foto do cliente e devolve em RGB, com uma rotacao opcional
     (0/90/180/270 graus, sentido horario) -- ou "auto".
 
@@ -223,20 +224,40 @@ def load_photo(image_path, rotate_deg=0):
     AUTO_ROTATE_PORTRAIT_DEG (convencao dos gabaritos de polaroide, que sao
     impressos deitados e cortados/girados depois); fotos deitadas (paisagem)
     ficam do jeito que estao -- nao faz sentido girar uma foto que ja veio
-    horizontal."""
-    img = Image.open(image_path).convert("RGB")
+    horizontal.
+
+    `rascunho`, se informado, e' o tamanho (px) que a tela precisa: um JPEG
+    grande ja e' aberto reduzido, mais rapido. So' a previa usa -- a imagem
+    exportada sempre sai da foto inteira."""
+    img = Image.open(image_path)
     if rotate_deg == "auto":
         w, h = img.size
         rotate_deg = AUTO_ROTATE_PORTRAIT_DEG if h > w else 0
+    if rascunho:
+        img.draft(None, (rascunho, rascunho))
+    img = img.convert("RGB")
     op = ROTATE_TRANSPOSE.get(rotate_deg % 360)
     if op is not None:
         img = img.transpose(op)
     return img
 
 
+def graus_na_tela(image_path, rotate_deg):
+    """Rotacao que a foto ja mostra na tela: na "auto" depende de ela estar
+    em pe' ou deitada (so' le o cabecalho do arquivo, sem abrir a foto toda)."""
+    if rotate_deg != "auto":
+        return rotate_deg
+    try:
+        with Image.open(image_path) as img:
+            w, h = img.size
+    except Exception:
+        return 0
+    return AUTO_ROTATE_PORTRAIT_DEG if h > w else 0
+
+
 def make_polaroid(image_path, total_w_px, total_h_px, photo_w_px, photo_h_px,
-                   left_px, top_px, bg_color, rotate_deg=0, fit_mode="cover"):
-    img = load_photo(image_path, rotate_deg)
+                   left_px, top_px, bg_color, rotate_deg=0, fit_mode="cover", rascunho=False):
+    img = load_photo(image_path, rotate_deg, max(photo_w_px, photo_h_px) if rascunho else None)
     img = fit_photo(img, photo_w_px, photo_h_px, fit_mode, bg_color)
     canvas = Image.new("RGB", (total_w_px, total_h_px), bg_color)
     canvas.paste(img, (left_px, top_px))
@@ -321,7 +342,8 @@ def load_psd_mask(psd_path):
     }
 
 
-def render_mask(photo_paths, mask, rotate_deg=0, rotations=None, fit_mode="cover", bg_color=(255, 255, 255)):
+def render_mask(photo_paths, mask, rotate_deg=0, rotations=None, fit_mode="cover", bg_color=(255, 255, 255),
+                rascunho=False):
     """Encaixa uma lista de fotos (uma por slot, na ordem dos slots) na
     moldura/folha carregada e devolve a imagem final ja composta. Se a
     lista tiver menos fotos que slots, os slots restantes ficam em
@@ -339,7 +361,7 @@ def render_mask(photo_paths, mask, rotate_deg=0, rotations=None, fit_mode="cover
         left, top, right, bottom = slot
         win_w, win_h = right - left, bottom - top
         deg = rotations[i] if rotations is not None else rotate_deg
-        img = load_photo(photo_path, deg)
+        img = load_photo(photo_path, deg, max(win_w, win_h) if rascunho else None)
         img = fit_photo(img, win_w, win_h, fit_mode, bg_color)
         base.paste(img, (left, top))
 
@@ -621,6 +643,68 @@ def with_cut_marks(mask):
     return out
 
 
+def reduzir_mascara(mask, max_w, max_h):
+    """Copia da mascara/grade encolhida pra caber em max_w x max_h (nunca
+    aumenta) -- a previa da tela nao precisa do tamanho de impressao."""
+    cw, ch = mask["canvas_size"]
+    escala = min(max_w / cw, max_h / ch)
+    if escala >= 1:
+        return mask
+    w, h = max(1, round(cw * escala)), max(1, round(ch * escala))
+    ex, ey = w / cw, h / ch
+    out = dict(mask)
+    out.update(
+        canvas_size=(w, h),
+        frame_rgba=mask["frame_rgba"].resize((w, h), Image.LANCZOS),
+        # arredonda a janela pra fora: a moldura cobre a sobra e nao fica fresta
+        slots=[(math.floor(l * ex), math.floor(t * ey), math.ceil(r * ex), math.ceil(b * ey))
+               for l, t, r, b in mask["slots"]],
+    )
+    return out
+
+
+def montar_previa(pedido):
+    """Monta a imagem da previa ja no tamanho da tela. Nao toca na janela,
+    entao pode rodar em segundo plano; `pedido` e' montado em _update_preview."""
+    d, max_w, max_h = pedido["in_d"], pedido["max_w"], pedido["max_h"]
+    rotations, default_rotate = pedido["rotations"], pedido["default_rotate"]
+
+    if pedido["mask"] is not None:
+        mask = pedido["mask"]
+        nomes = listar_fotos(d)[:len(mask["slots"])]
+        if not nomes:
+            mask = reduzir_mascara(mask, max_w, max_h)
+            return Image.alpha_composite(
+                Image.new("RGBA", mask["canvas_size"], (255, 255, 255, 255)),
+                mask["frame_rgba"],
+            ).convert("RGB")
+        mask = reduzir_mascara(regenerate_grid_for_count(mask, len(nomes)), max_w, max_h)
+        return render_mask(
+            [os.path.join(d, n) for n in nomes], mask,
+            rotations=[rotations.get(n, default_rotate) for n in nomes],
+            fit_mode=pedido["fit_mode"], bg_color=pedido["bg_color"], rascunho=True,
+        )
+
+    p = pedido["params"]
+    escala = min(max_w / p["total_w_px"], max_h / p["total_h_px"], 1)
+    px = {k: max(1, round(p[k] * escala)) for k in ("total_w_px", "total_h_px", "photo_w_px", "photo_h_px")}
+    nomes = listar_fotos(d)[:1]
+    if not nomes:
+        return Image.new("RGB", (px["total_w_px"], px["total_h_px"]), pedido["bg_color"])
+    return make_polaroid(
+        os.path.join(d, nomes[0]), px["total_w_px"], px["total_h_px"], px["photo_w_px"], px["photo_h_px"],
+        round(p["left_px"] * escala), round(p["top_px"] * escala), pedido["bg_color"],
+        rotations.get(nomes[0], default_rotate), pedido["fit_mode"], rascunho=True,
+    )
+
+
+def listar_fotos(d):
+    """Nomes das fotos da pasta, em ordem (vazio se a pasta nao existir)."""
+    if not d or not os.path.isdir(d):
+        return []
+    return [f for f in sorted(os.listdir(d)) if os.path.splitext(f)[1].lower() in VALID_EXT]
+
+
 def fast_crop_thumb(image_path, rotate_deg, target_w, target_h, max_dim=170,
                      fit_mode="cover", bg_color=(255, 255, 255)):
     """Versao rapida do fit_photo pra miniaturas: encolhe o alvo pro
@@ -630,6 +714,15 @@ def fast_crop_thumb(image_path, rotate_deg, target_w, target_h, max_dim=170,
     scale = max_dim / max(target_w, target_h)
     tw, th = max(1, round(target_w * scale)), max(1, round(target_h * scale))
     return fit_photo(img, tw, th, fit_mode, bg_color)
+
+
+def montar_miniatura(path, deg, target, fit_mode, bg_color):
+    """Miniatura de uma foto da galeria (`target` = janela da foto, em px)."""
+    if target:
+        return fast_crop_thumb(path, deg, target[0], target[1], fit_mode=fit_mode, bg_color=bg_color)
+    img = load_photo(path, deg)
+    img.thumbnail((170, 170), Image.LANCZOS)
+    return img
 
 
 class PolaroidApp:
@@ -645,6 +738,10 @@ class PolaroidApp:
         self.mask_data = None
         self.photo_rotations = {}  # nome do arquivo -> rotacao (graus) individual
         self.gallery_widgets = {}  # nome do arquivo -> Label da miniatura
+        self._previa_num = 0  # numero do ultimo pedido de previa (os antigos sao descartados)
+        self._previa_ocupada = False
+        self._previa_pendente = None  # pedido que chegou enquanto outra previa era montada
+        self._carregando_mascara = False
 
         self._setup_style()
         self._set_window_icon()
@@ -880,19 +977,23 @@ class PolaroidApp:
 
         self.mask_path = tk.StringVar()
         ttk.Entry(mask_box, textvariable=self.mask_path).grid(row=0, column=0, sticky="we", padx=(8, 4), pady=(8, 4))
-        ttk.Button(mask_box, text="Escolher...", command=self._pick_psd).grid(row=0, column=1, padx=(0, 8), pady=(8, 4))
+        pick_btn = ttk.Button(mask_box, text="Escolher...", command=self._pick_psd)
+        pick_btn.grid(row=0, column=1, padx=(0, 8), pady=(8, 4))
+        self.mask_btns = [pick_btn]  # ficam bloqueados enquanto um PSD e' aberto
 
         presets_row = ttk.Frame(mask_box)
         presets_row.grid(row=1, column=0, columnspan=2, sticky="we", padx=8, pady=(2, 6))
         for name in PRESET_MASKS:
-            ttk.Button(
+            preset_btn = ttk.Button(
                 presets_row, text=name, width=15,
                 command=lambda n=name: self._use_preset(n),
-            ).pack(side="left", padx=(0, 4))
+            )
+            preset_btn.pack(side="left", padx=(0, 4))
+            self.mask_btns.append(preset_btn)
 
-        ttk.Button(mask_box, text="Carregar mascara", command=self._load_mask).grid(
-            row=2, column=0, columnspan=2, sticky="we", padx=8, pady=(0, 6)
-        )
+        self.load_btn = ttk.Button(mask_box, text="Carregar mascara", command=self._load_mask)
+        self.load_btn.grid(row=2, column=0, columnspan=2, sticky="we", padx=8, pady=(0, 6))
+        self.mask_btns.append(self.load_btn)
 
         self.mask_info_label = ttk.Label(mask_box, text="Nenhuma mascara carregada.",
                                           justify="left", wraplength=250, style="Muted.TLabel")
@@ -997,8 +1098,9 @@ class PolaroidApp:
         # ---- Acoes ----
         actions = ttk.Frame(left_col)
         actions.pack(fill="x", padx=8, pady=(16, 4))
-        ttk.Button(actions, text="Atualizar previa e galeria",
-                   command=lambda: self._recalc(preview=True, rebuild_gallery=True)).pack(fill="x", pady=2)
+        self.update_btn = ttk.Button(actions, text="Atualizar previa e galeria",
+                                      command=lambda: self._recalc(preview=True, rebuild_gallery=True))
+        self.update_btn.pack(fill="x", pady=2)
         self.process_btn = ttk.Button(actions, text="Processar pasta", style="Accent.TButton",
                                        command=self._start_processing)
         self.process_btn.pack(fill="x", pady=(8, 2))
@@ -1018,8 +1120,12 @@ class PolaroidApp:
         notebook.add(log_tab, text="Log")
 
         # -- aba Previa --
-        ttk.Label(preview_tab, text="Previa da primeira foto / folha da pasta",
-                  style="Muted.TLabel").pack(anchor="w", padx=4, pady=(8, 4))
+        preview_header = ttk.Frame(preview_tab)
+        preview_header.pack(fill="x", padx=4, pady=(8, 4))
+        ttk.Label(preview_header, text="Previa da primeira foto / folha da pasta",
+                  style="Muted.TLabel").pack(side="left")
+        self.preview_status = ttk.Label(preview_header, text="", style="Muted.TLabel")
+        self.preview_status.pack(side="right")
         preview_card = ttk.Frame(preview_tab, style="Card.TFrame")
         preview_card.pack(fill="both", expand=True, padx=4, pady=(0, 8))
         self.preview_canvas = tk.Canvas(preview_card, bg=CARD_BG, highlightthickness=0)
@@ -1119,6 +1225,11 @@ class PolaroidApp:
         self.mask_path.set(PRESET_MASKS[name])
         self._load_mask()
 
+    def _em_segundo_plano(self, func, *args):
+        """Roda `func` fora da linha da janela. O resultado volta pela
+        log_queue: so' a linha principal mexe na tela."""
+        threading.Thread(target=func, args=args, daemon=True).start()
+
     def _log(self, msg):
         self.log_queue.put(("log", msg))
 
@@ -1151,6 +1262,12 @@ class PolaroidApp:
                         widget.configure(text="erro ao ler", image="")
                 elif kind == "gallery_status":
                     self.gallery_status.configure(text=payload[0])
+                elif kind == "girada":
+                    self._foto_girada(*payload)
+                elif kind == "previa":
+                    self._previa_pronta(*payload)
+                elif kind == "mascara":
+                    self._mascara_lida(*payload)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
@@ -1200,20 +1317,44 @@ class PolaroidApp:
         self._recalc(preview=True, rebuild_gallery=True)
 
     def _load_mask(self):
+        if self._carregando_mascara:
+            return
         path = self.mask_path.get().strip()
         if not path:
             messagebox.showerror("Erro", "Escolha um arquivo .psd primeiro.")
             return
-        if not os.path.isfile(path):
-            messagebox.showerror("Erro", f"Arquivo nao encontrado:\n{path}")
-            return
+        self._carregando_mascara = True
+        for btn in self.mask_btns:
+            btn.configure(state="disabled")
+        self.load_btn.configure(text="Carregando…")
+        self.mask_info_label.configure(text="Carregando a máscara…")
+        self._em_segundo_plano(self._ler_mascara_worker, path)
+
+    def _ler_mascara_worker(self, path):
+        base, erro = None, None
         try:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Arquivo nao encontrado:\n{path}")
             base = prepare_sheet_mask(load_psd_mask(path))
         except Exception as e:
+            erro = str(e)
+        self.log_queue.put(("mascara", path, base, erro))
+
+    def _mascara_lida(self, path, base, erro):
+        self._carregando_mascara = False
+        for btn in self.mask_btns:
+            btn.configure(state="normal")
+        self.load_btn.configure(text="Carregar mascara")
+        if self.mode.get() != "mask":
+            # trocou de tipo de moldura enquanto o PSD abria: nao mexe na grade
+            self.mask_info_label.configure(text="Nenhuma mascara carregada.")
+            return
+        if erro is not None:
             self.mask_data = None
             self.mask_base = None
-            self.mask_info_label.configure(text=f"Erro ao carregar: {e}")
-            self._log(f"Erro ao carregar mascara: {e}")
+            self.mask_info_label.configure(text=f"Erro ao carregar: {erro}")
+            self._log(f"Erro ao carregar mascara: {erro}")
+            self._recalc(preview=True)
             return
         self.mask_base = base
         # folha de ima (varias fotos e linhas de corte no PSD): o reforco
@@ -1324,6 +1465,24 @@ class PolaroidApp:
         dpi = EXPORT_DPI  # todo projeto e' exportado em 300 dpi, sempre
         return total_w, total_h, photo_w, photo_h, dpi
 
+    def _params_manual(self):
+        """Medidas do modo manual em pixels (ValueError/AttributeError se
+        ainda nao houver medidas validas)."""
+        total_w, total_h, photo_w, photo_h, dpi = self._read_sizes()
+        left, top, right, bottom = self._current_margins
+        return dict(
+            total_w_px=cm_to_px(total_w, dpi),
+            total_h_px=cm_to_px(total_h, dpi),
+            photo_w_px=cm_to_px(photo_w, dpi),
+            photo_h_px=cm_to_px(photo_h, dpi),
+            left_px=cm_to_px(left, dpi),
+            top_px=cm_to_px(top, dpi),
+            bg_color=self.bg_color,
+            dpi=dpi,
+            rotate_deg=self._read_rotate(),
+            fit_mode=self.fit_mode.get(),
+        )
+
     def _recalc(self, preview=False, rebuild_gallery=False):
         mode = self.mode.get()
         if mode == "grid":
@@ -1402,92 +1561,75 @@ class PolaroidApp:
         return self.photo_rotations.get(name, self._read_rotate())
 
     def _all_files(self):
-        d = self.in_dir.get()
-        if not d or not os.path.isdir(d):
-            return []
-        return [
-            f for f in sorted(os.listdir(d))
-            if os.path.splitext(f)[1].lower() in VALID_EXT
-        ]
-
-    def _first_image(self):
-        images = self._first_images(1)
-        return images[0] if images else None
-
-    def _first_images(self, n):
-        d = self.in_dir.get()
-        if not d or not os.path.isdir(d):
-            return []
-        found = []
-        for name in sorted(os.listdir(d)):
-            if os.path.splitext(name)[1].lower() in VALID_EXT:
-                found.append(os.path.join(d, name))
-                if len(found) >= n:
-                    break
-        return found
+        return listar_fotos(self.in_dir.get())
 
     def _update_preview(self):
+        """Pede uma previa nova. Ela e' montada em segundo plano; se ja houver
+        uma sendo montada, so' o ultimo pedido fica na fila."""
+        self._previa_num += 1
+        self._previa_pendente = None
+        mask, params = None, None
         if self.mode.get() != "manual":
-            if self.mask_data is None:
+            mask = self.mask_data
+            if mask is None:
                 self.preview_canvas.delete("all")
+                self._mostrar_estado_previa()
                 return
-            canvas_w, canvas_h = self.mask_data["canvas_size"]
-            n_slots = len(self.mask_data["slots"])
-            img_paths = self._first_images(n_slots)
-            if img_paths:
-                try:
-                    rotations = [self._rotation_for(os.path.basename(p)) for p in img_paths]
-                    preview_mask = regenerate_grid_for_count(self.mask_data, len(img_paths))
-                    canvas_img = render_mask(
-                        img_paths, preview_mask, rotations=rotations,
-                        fit_mode=self.fit_mode.get(), bg_color=self.bg_color,
-                    )
-                except Exception as e:
-                    self._log(f"Erro na previa: {e}")
-                    return
-            else:
-                canvas_img = Image.alpha_composite(
-                    Image.new("RGBA", (canvas_w, canvas_h), (255, 255, 255, 255)),
-                    self.mask_data["frame_rgba"],
-                ).convert("RGB")
         else:
-            img_path = self._first_image()
             try:
-                total_w, total_h, photo_w, photo_h, dpi = self._read_sizes()
-                left, top, right, bottom = self._current_margins
+                params = self._params_manual()
             except (ValueError, AttributeError):
+                self._mostrar_estado_previa()
                 return
 
-            total_w_px = cm_to_px(total_w, dpi)
-            total_h_px = cm_to_px(total_h, dpi)
-            photo_w_px = cm_to_px(photo_w, dpi)
-            photo_h_px = cm_to_px(photo_h, dpi)
-            left_px = cm_to_px(left, dpi)
-            top_px = cm_to_px(top, dpi)
+        cw, ch = self._tamanho_previa()
+        self._previa_pendente = dict(
+            num=self._previa_num, in_d=self.in_dir.get(), mask=mask, params=params,
+            rotations=dict(self.photo_rotations), default_rotate=self._read_rotate(),
+            fit_mode=self.fit_mode.get(), bg_color=self.bg_color,
+            max_w=max(1, cw - 20), max_h=max(1, ch - 20),
+        )
+        self._proxima_previa()
 
-            if img_path:
-                try:
-                    canvas_img = make_polaroid(
-                        img_path, total_w_px, total_h_px, photo_w_px, photo_h_px,
-                        left_px, top_px, self.bg_color, self._rotation_for(os.path.basename(img_path)),
-                        self.fit_mode.get(),
-                    )
-                except Exception as e:
-                    self._log(f"Erro na previa: {e}")
-                    return
-            else:
-                canvas_img = Image.new("RGB", (total_w_px, total_h_px), self.bg_color)
-
+    def _tamanho_previa(self):
         cw, ch = self.preview_canvas.winfo_width(), self.preview_canvas.winfo_height()
-        if cw <= 1:
-            cw = 420
-        if ch <= 1:
-            ch = 340
-        thumb = canvas_img.copy()
-        thumb.thumbnail((cw - 20, ch - 20), Image.LANCZOS)
-        self.preview_photo = ImageTk.PhotoImage(thumb)
+        return (cw if cw > 1 else 420), (ch if ch > 1 else 340)
+
+    def _proxima_previa(self):
+        if not self._previa_ocupada and self._previa_pendente is not None:
+            pedido, self._previa_pendente = self._previa_pendente, None
+            self._previa_ocupada = True
+            self._em_segundo_plano(self._previa_worker, pedido)
+        self._mostrar_estado_previa()
+
+    def _previa_worker(self, pedido):
+        try:
+            self.log_queue.put(("previa", pedido["num"], montar_previa(pedido), None))
+        except Exception as e:
+            self.log_queue.put(("previa", pedido["num"], None, str(e)))
+
+    def _previa_pronta(self, num, img, erro):
+        self._previa_ocupada = False
+        if num != self._previa_num:  # ja mudou alguma coisa: esta aqui nao vale mais
+            self._proxima_previa()
+            return
+        if erro is not None:
+            self._log(f"Erro na previa: {erro}")
+            self._mostrar_estado_previa("Erro na prévia (veja a aba Log)")
+            return
+        cw, ch = self._tamanho_previa()
+        self.preview_photo = ImageTk.PhotoImage(img)
         self.preview_canvas.delete("all")
         self.preview_canvas.create_image(cw // 2, ch // 2, image=self.preview_photo)
+        self._mostrar_estado_previa()
+
+    def _mostrar_estado_previa(self, texto=""):
+        if self._previa_ocupada:
+            self.update_btn.configure(state="disabled", text="Atualizando…")
+            self.preview_status.configure(text="Atualizando…")
+        else:
+            self.update_btn.configure(state="normal", text="Atualizar previa e galeria")
+            self.preview_status.configure(text=texto)
 
     # ------------------------------------------------------- galeria ----
     def _thumb_target_size(self):
@@ -1528,10 +1670,10 @@ class PolaroidApp:
             img_label.pack()
             short_name = name if len(name) <= 22 else name[:19] + "..."
             tk.Label(cell, text=short_name, bg=CARD_BG, fg=TEXT, font=("Segoe UI", 8)).pack(pady=(6, 4))
-            ttk.Button(
-                cell, text="Girar 90°", width=12,
-                command=lambda n=name, li=img_label: self._rotate_gallery_photo(n, li),
-            ).pack()
+            girar_btn = ttk.Button(cell, text="Girar 90°", width=12)
+            girar_btn.configure(
+                command=lambda n=name, li=img_label, b=girar_btn: self._rotate_gallery_photo(n, li, b))
+            girar_btn.pack()
             self.gallery_widgets[name] = img_label
 
         self.gallery_status.configure(text=f"Gerando previa de {len(files)} fotos...")
@@ -1552,36 +1694,43 @@ class PolaroidApp:
             path = os.path.join(d, name)
             deg = rotations.get(name, default_rotate)
             try:
-                if target:
-                    img = fast_crop_thumb(path, deg, target[0], target[1], fit_mode=fit_mode, bg_color=bg_color)
-                else:
-                    img = load_photo(path, deg)
-                    img.thumbnail((170, 170), Image.LANCZOS)
+                img = montar_miniatura(path, deg, target, fit_mode, bg_color)
                 self.log_queue.put(("gallery_thumb", name, img))
             except Exception as e:
                 self.log_queue.put(("gallery_error", name, str(e)))
         self.log_queue.put(("gallery_status", f"{len(files)} fotos"))
 
-    def _rotate_gallery_photo(self, name, label_widget):
-        current = self._rotation_for(name)
-        current_deg = current if isinstance(current, int) else 0
-        new_deg = (current_deg + 90) % 360
-        self.photo_rotations[name] = new_deg
+    def _rotate_gallery_photo(self, name, label_widget, button):
         path = os.path.join(self.in_dir.get(), name)
-        target = self._thumb_target_size()
-        try:
-            if target:
-                img = fast_crop_thumb(path, new_deg, target[0], target[1],
-                                       fit_mode=self.fit_mode.get(), bg_color=self.bg_color)
-            else:
-                img = load_photo(path, new_deg)
-                img.thumbnail((170, 170), Image.LANCZOS)
-            photo = ImageTk.PhotoImage(img)
-            label_widget.configure(image=photo)
-            label_widget.image = photo
-        except Exception:
-            pass
+        # parte da rotacao que esta na tela, entao o primeiro clique ja gira
+        # so' 90 graus (na "auto" a foto em pe' aparece em 270)
+        new_deg = (graus_na_tela(path, self._rotation_for(name)) + 90) % 360
+        self.photo_rotations[name] = new_deg
+        button.configure(state="disabled", text="Girando…")
+        self._em_segundo_plano(
+            self._girar_worker, name, label_widget, button, path, new_deg,
+            self._thumb_target_size(), self.fit_mode.get(), self.bg_color,
+        )
         self._recalc(preview=True)
+
+    def _girar_worker(self, name, label_widget, button, path, deg, target, fit_mode, bg_color):
+        img = None
+        try:
+            img = montar_miniatura(path, deg, target, fit_mode, bg_color)
+        except Exception as e:
+            self._log(f"Erro ao girar {name}: {e}")
+        self.log_queue.put(("girada", name, label_widget, button, img))
+
+    def _foto_girada(self, name, label_widget, button, img):
+        if self.gallery_widgets.get(name) is not label_widget:
+            return  # a galeria foi refeita enquanto a foto girava
+        button.configure(state="normal", text="Girar 90°")
+        if img is None:
+            label_widget.configure(text="erro ao ler", image="")
+            return
+        photo = ImageTk.PhotoImage(img)
+        label_widget.configure(image=photo, text="")
+        label_widget.image = photo
 
     # ---------------------------------------------------- processing ----
     def _start_processing(self):
@@ -1601,6 +1750,9 @@ class PolaroidApp:
             return
 
         if self.mode.get() != "manual":
+            if self.mode.get() == "mask" and self._carregando_mascara:
+                messagebox.showinfo("Aguarde", "A máscara ainda está sendo carregada.")
+                return
             if self.mask_data is None:
                 messagebox.showerror("Erro", "Carregue uma mascara (ou ajuste a grade) antes de processar.")
                 return
@@ -1611,24 +1763,10 @@ class PolaroidApp:
             )
         else:
             try:
-                total_w, total_h, photo_w, photo_h, dpi = self._read_sizes()
-                left, top, right, bottom = self._current_margins
+                params = self._params_manual()
             except (ValueError, AttributeError):
                 messagebox.showerror("Erro", "Confira as medidas informadas.")
                 return
-
-            params = dict(
-                total_w_px=cm_to_px(total_w, dpi),
-                total_h_px=cm_to_px(total_h, dpi),
-                photo_w_px=cm_to_px(photo_w, dpi),
-                photo_h_px=cm_to_px(photo_h, dpi),
-                left_px=cm_to_px(left, dpi),
-                top_px=cm_to_px(top, dpi),
-                bg_color=self.bg_color,
-                dpi=dpi,
-                rotate_deg=self._read_rotate(),
-                fit_mode=self.fit_mode.get(),
-            )
             worker = self._process_worker_manual
             args = (in_d, out_d, files, params, dict(self.photo_rotations))
 
