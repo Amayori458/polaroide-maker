@@ -917,14 +917,18 @@ def texto_final(r):
     return titulo, f"{texto}\n\nSalvas em: {r['out_d']}"
 
 
+def tamanho_miniatura(target_w, target_h, max_dim=170):
+    escala = max_dim / max(target_w, target_h)
+    return max(1, round(target_w * escala)), max(1, round(target_h * escala))
+
+
 def fast_crop_thumb(image_path, rotate_deg, target_w, target_h, max_dim=170,
                      fit_mode="cover", bg_color=(255, 255, 255)):
     """Versao rapida do fit_photo pra miniaturas: encolhe o alvo pro
     tamanho de miniatura antes de processar, ao inves de processar em
     resolucao cheia e so depois encolher."""
     img = load_photo(image_path, rotate_deg)
-    scale = max_dim / max(target_w, target_h)
-    tw, th = max(1, round(target_w * scale)), max(1, round(target_h * scale))
+    tw, th = tamanho_miniatura(target_w, target_h, max_dim)
     return fit_photo(img, tw, th, fit_mode, bg_color)
 
 
@@ -1604,7 +1608,7 @@ class PolaroidApp:
                     num, name, msg = payload
                     widget = self.gallery_widgets.get(name)
                     if num == self._galeria_num and widget is not None:
-                        widget.configure(text="erro ao ler", image="")
+                        self._mostrar_erro_miniatura(widget)
                 elif kind == "gallery_status":
                     num, texto = payload
                     if num == self._galeria_num:
@@ -2064,13 +2068,17 @@ class PolaroidApp:
             return
 
         target = self._galeria_alvo = self._thumb_target_size()
+        # quadro cinza do tamanho exato da miniatura: a galeria ja nasce com o
+        # tamanho final e nada pula quando a foto chega
+        self._quadro_vazio = ImageTk.PhotoImage(
+            Image.new("RGB", tamanho_miniatura(*target) if target else (170, 130), BORDER))
         cols = 5
         for idx, name in enumerate(files):
             r, c = divmod(idx, cols)
             cell = tk.Frame(self.gallery_inner, bg=CARD_BG, highlightbackground=BORDER,
                              highlightthickness=1, padx=8, pady=8)
             cell.grid(row=r, column=c, padx=8, pady=8, sticky="n")
-            img_label = tk.Label(cell, bg=CARD_BG, width=170, height=130)
+            img_label = tk.Label(cell, bg=CARD_BG, fg=TEXT, font=FONT, image=self._quadro_vazio, compound="center")
             img_label.pack()
             short_name = name if len(name) <= 22 else name[:19] + "..."
             tk.Label(cell, text=short_name, bg=CARD_BG, fg=TEXT, font=("Segoe UI", 8)).pack(pady=(6, 4))
@@ -2102,6 +2110,9 @@ class PolaroidApp:
                 self.log_queue.put(("gallery_error", num, name, str(e)))
         self.log_queue.put(("gallery_status", num, f"{len(files)} fotos"))
 
+    def _mostrar_erro_miniatura(self, label_widget):
+        label_widget.configure(image=self._quadro_vazio, text="erro ao ler")
+
     def _rotate_gallery_photo(self, name, label_widget, button):
         path = os.path.join(self.in_dir.get(), name)
         # parte da rotacao que esta na tela, entao o primeiro clique ja gira
@@ -2128,7 +2139,7 @@ class PolaroidApp:
             return  # a galeria foi refeita enquanto a foto girava
         button.configure(state="normal", text="Girar 90°")
         if img is None:
-            label_widget.configure(text="erro ao ler", image="")
+            self._mostrar_erro_miniatura(label_widget)
             return
         photo = ImageTk.PhotoImage(img)
         label_widget.configure(image=photo, text="")
