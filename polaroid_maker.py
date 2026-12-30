@@ -1054,6 +1054,18 @@ class PolaroidApp:
         sidebar_container.pack(side="left", fill="y")
         sidebar_container.pack_propagate(False)
 
+        # rodape fixo da coluna: a acao principal fica sempre a' vista (vem antes
+        # da parte que rola pra ter o espaco garantido)
+        rodape = ttk.Frame(sidebar_container)
+        rodape.pack(side="bottom", fill="x")
+        self.process_btn = ttk.Button(rodape, text="Processar pasta", style="Accent.TButton",
+                                       command=self._start_processing)
+        self.process_btn.pack(fill="x", padx=8, pady=(10, 2))
+        self.progress = ttk.Progressbar(rodape, mode="determinate", style="Accent.Horizontal.TProgressbar")
+        self.progress.pack(fill="x", padx=8, pady=(6, 0))
+        self.progress_label = ttk.Label(rodape, text="", style="Muted.TLabel")
+        self.progress_label.pack(anchor="w", padx=8, pady=(2, 0))
+
         sidebar_canvas = tk.Canvas(sidebar_container, bg=BG, highlightthickness=0)
         sidebar_scroll = ttk.Scrollbar(sidebar_container, orient="vertical", command=sidebar_canvas.yview)
         left_col = ttk.Frame(sidebar_canvas)
@@ -1069,6 +1081,7 @@ class PolaroidApp:
         )
         sidebar_canvas.pack(side="left", fill="both", expand=True)
         sidebar_scroll.pack(side="right", fill="y")
+        rodape.lift()  # no Tab, "Processar pasta" vem depois dos ajustes
 
         def on_sidebar_wheel(event):
             sidebar_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
@@ -1123,8 +1136,15 @@ class PolaroidApp:
             justify="left", style="Muted.TLabel",
         ).pack(anchor="w", padx=8, pady=(0, 8))
 
+        # ---- Mais opcoes: encaixe, cor da borda e linha de corte ----
+        # (criado aqui, colocado na coluna depois das medidas)
+        mais_box = ttk.Frame(left_col)
+        self.mais_btn = ttk.Button(mais_box, text="Mais opções ▸", command=self._alternar_mais_opcoes)
+        self.mais_btn.pack(fill="x", padx=8, pady=(6, 2))
+        self.mais_frame = ttk.Frame(mais_box)  # fechado ao abrir o programa
+
         # ---- Modo de encaixe ----
-        fit_box = ttk.LabelFrame(left_col, text="Encaixe da foto na janela")
+        fit_box = ttk.LabelFrame(self.mais_frame, text="Encaixe da foto na janela")
         fit_box.pack(fill="x", **pad)
         self.fit_mode = tk.StringVar(value="cover")  # ajustado por _on_mode_change/_load_mask conforme o modo
         ttk.Radiobutton(
@@ -1167,8 +1187,14 @@ class PolaroidApp:
             variable=self.mode, command=self._on_mode_change,
         ).pack(anchor="w", padx=8, pady=(0, 8))
 
+        # as medidas/mascara/grade do tipo escolhido entram sempre aqui
+        self.modo_box = ttk.Frame(left_col)
+        self.modo_box.pack(fill="x")
+        mais_box.pack(fill="x")
+        mais_box.lift()  # o Tab segue esta ordem, nao a do pack
+
         # ---- Modo manual: container ----
-        self.manual_frame = ttk.Frame(left_col)
+        self.manual_frame = ttk.Frame(self.modo_box)
 
         sizes = ttk.LabelFrame(self.manual_frame, text="Medidas (cm)")
         sizes.pack(fill="x", **pad)
@@ -1199,7 +1225,7 @@ class PolaroidApp:
             entry_var.trace_add("write", lambda *a: self._medida_mudou())
 
         # ---- Modo mascara: container ----
-        self.mask_frame = ttk.Frame(left_col)
+        self.mask_frame = ttk.Frame(self.modo_box)
 
         mask_box = ttk.LabelFrame(self.mask_frame, text="Arquivo .psd da mascara")
         mask_box.pack(fill="x", **pad)
@@ -1248,7 +1274,7 @@ class PolaroidApp:
             ).grid(row=5, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 8))
 
         # ---- Modo grade simples: container ----
-        self.grid_frame = ttk.Frame(left_col)
+        self.grid_frame = ttk.Frame(self.modo_box)
 
         grid_presets_box = ttk.LabelFrame(self.grid_frame, text="Atalhos")
         grid_presets_box.pack(fill="x", **pad)
@@ -1294,8 +1320,8 @@ class PolaroidApp:
         self.grid_info_label.grid(row=32, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 8))
 
         # ---- Linha de corte (o "risco" que marca onde cada foto termina) ----
-        guide_box = ttk.LabelFrame(self.grid_frame, text="Linha de corte")
-        guide_box.pack(fill="x", **pad)
+        guide_box = ttk.LabelFrame(self.mais_frame, text="Linha de corte")
+        self.guide_box = guide_box  # so' aparece na grade simples (_on_mode_change)
         ttk.Label(
             guide_box,
             text="Linha fina em volta de cada foto, pra marcar onde\numa termina e a proxima comeca (0 = sem linha).",
@@ -1306,11 +1332,11 @@ class PolaroidApp:
         guide_width_row = ttk.Frame(guide_box)
         guide_width_row.pack(anchor="w", padx=8, pady=(0, 4))
         ttk.Label(guide_width_row, text="Espessura (cm):").pack(side="left", padx=(0, 6))
-        guide_width_entry = ttk.Entry(guide_width_row, textvariable=self.grid_guide_width, width=8)
-        guide_width_entry.pack(side="left")
+        self.guide_width_entry = ttk.Entry(guide_width_row, textvariable=self.grid_guide_width, width=8)
+        self.guide_width_entry.pack(side="left")
         guide_width_erro = ttk.Label(guide_width_row, text="", style="Erro.TLabel", wraplength=110, justify="left")
         guide_width_erro.pack(side="left", padx=(6, 0))
-        self._registrar_campo("grid", guide_width_entry, self.grid_guide_width, guide_width_erro, pode_zero)
+        self._registrar_campo("grid", self.guide_width_entry, self.grid_guide_width, guide_width_erro, pode_zero)
 
         self.grid_guide_color = "#999999"
         guide_color_row = ttk.Frame(guide_box)
@@ -1340,19 +1366,10 @@ class PolaroidApp:
 
         # ---- Acoes ----
         actions = ttk.Frame(left_col)
-        actions.pack(fill="x", padx=8, pady=(16, 4))
+        actions.pack(fill="x", padx=8, pady=(8, 8))
         self.update_btn = ttk.Button(actions, text="Atualizar previa e galeria",
                                       command=lambda: self._recalc(preview=True, rebuild_gallery=True))
         self.update_btn.pack(fill="x", pady=2)
-        self.process_btn = ttk.Button(actions, text="Processar pasta", style="Accent.TButton",
-                                       command=self._start_processing)
-        self.process_btn.pack(fill="x", pady=(8, 2))
-
-        self.progress = ttk.Progressbar(left_col, mode="determinate", style="Accent.Horizontal.TProgressbar")
-        self.progress.pack(fill="x", padx=8, pady=(10, 0))
-        self.progress_label = ttk.Label(left_col, text="", style="Muted.TLabel")
-        self.progress_label.pack(anchor="w", padx=8, pady=(2, 0))
-
         # ---- Coluna direita: abas ----
         notebook = ttk.Notebook(right_col)
         notebook.pack(fill="both", expand=True)
@@ -1461,6 +1478,8 @@ class PolaroidApp:
 
     def _mostrar_campo(self, entry):
         """Rola a coluna ate o campo e poe o cursor nele."""
+        if entry is self.guide_width_entry and not self.mais_frame.winfo_manager():
+            self._alternar_mais_opcoes()
         self.root.update_idletasks()
         altura = max(1, self.sidebar_inner.winfo_height())
         y = entry.winfo_rooty() - self.sidebar_inner.winfo_rooty()
@@ -1628,12 +1647,21 @@ class PolaroidApp:
             pass
         self.root.after(100, self._poll_queue)
 
+    def _alternar_mais_opcoes(self):
+        if self.mais_frame.winfo_manager():
+            self.mais_frame.pack_forget()
+            self.mais_btn.configure(text="Mais opções ▸")
+        else:
+            self.mais_frame.pack(fill="x")
+            self.mais_btn.configure(text="Mais opções ▾")
+
     # ----------------------------------------------------- modo ----
     def _on_mode_change(self):
         mode = self.mode.get()
         self.manual_frame.pack_forget()
         self.mask_frame.pack_forget()
         self.grid_frame.pack_forget()
+        self.guide_box.pack_forget()
         if mode == "manual":
             self.manual_frame.pack(fill="x")
             # o imã/polaroide avulso (1 foto) sempre preenche e corta --
@@ -1648,6 +1676,7 @@ class PolaroidApp:
         else:
             self._mostrar_marcas("grid")
             self.grid_frame.pack(fill="x")
+            self.guide_box.pack(fill="x", padx=8, pady=5)
             # folha com varias fotos: nunca corta ninguem por padrao
             self.fit_mode.set("contain")
             self.rotate_deg.set("auto")

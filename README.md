@@ -98,7 +98,7 @@ Na janela:
 5. **Lado da borda grossa**: escolhe se a "aba" da polaroid fica à esquerda,
    direita, topo ou embaixo (as opções mudam automaticamente dependendo se a
    moldura é mais larga ou mais alta que a foto).
-6. **Cor da moldura**: branco por padrão, pode trocar.
+6. **Cor da moldura**: branco por padrão, pode trocar em **"Mais opções"**.
 
 ### Modo máscara PSD pronta
 
@@ -226,6 +226,8 @@ perde quase metade da altura no corte. Duas saídas pra isso:
   sobra uma borda da cor escolhida nos dois lados que não bate a proporção.
 
 ### Encaixe da foto na janela
+
+Fica em **"Mais opções"**, junto com a cor da borda e a linha de corte.
 
 - **Preencher e cortar o excesso**: a foto preenche a janela inteira sem
   sobrar nada, cortando o que não couber — é o comportamento de "preencher"
