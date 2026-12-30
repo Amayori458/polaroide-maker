@@ -25,7 +25,9 @@ Como usar:
 
 import math
 import os
+import re
 import sys
+import tempfile
 import queue
 import threading
 import tkinter as tk
@@ -129,6 +131,42 @@ def parse_float(text):
     if not text:
         raise ValueError("valor vazio")
     return float(text)
+
+
+# conferencia dos campos de medida: o texto do aviso ja traz um exemplo certo
+MEDIDA_MAXIMA_CM = 200  # acima disso e' erro de digitacao (1015 em vez de 10,15)
+
+
+def erro_medida(text, minimo_zero=False):
+    """Aviso pra mostrar ao lado do campo de medida em cm, ou "" se estiver
+    certo. `minimo_zero`: o campo aceita 0 (borda, espaco, margem, linha)."""
+    exemplo = "0,5" if minimo_zero else "10,15"
+    if not text.strip():
+        return f"Preencha a medida. Ex.: {exemplo}"
+    try:
+        valor = parse_float(text)
+    except ValueError:
+        return f"Número inválido. Ex.: {exemplo}"
+    if not math.isfinite(valor):
+        return f"Número inválido. Ex.: {exemplo}"
+    if valor < 0 or (valor == 0 and not minimo_zero):
+        return f"Precisa ser {'zero ou mais' if minimo_zero else 'maior que zero'}. Ex.: {exemplo}"
+    if valor > MEDIDA_MAXIMA_CM:
+        return f"Grande demais: a medida é em cm. Ex.: {exemplo}"
+    return ""
+
+
+def erro_inteiro(text):
+    """Igual a erro_medida, pra colunas e linhas da grade."""
+    if not text.strip():
+        return "Preencha a quantidade. Ex.: 3"
+    try:
+        valor = parse_float(text)
+    except ValueError:
+        return "Número inválido. Ex.: 3"
+    if not math.isfinite(valor) or valor != int(valor) or valor < 1:
+        return "Use um número inteiro. Ex.: 3"
+    return ""
 
 
 def cm_to_px(cm, dpi):
@@ -705,6 +743,71 @@ def listar_fotos(d):
     return [f for f in sorted(os.listdir(d)) if os.path.splitext(f)[1].lower() in VALID_EXT]
 
 
+# ------------------------------------------------- pastas e arquivos ----
+def nomes_de_saida(files, n_slots=1):
+    """Nome do arquivo gerado pra cada foto (ou pra cada folha, quando a
+    moldura tem varias janelas), na ordem. Duas fotos com o mesmo nome
+    (foto.jpg e foto.png) viram foto_polaroid.jpg e foto_polaroid_2.jpg."""
+    if n_slots > 1:
+        return [f"folha_{i:03d}.jpg" for i in range(1, math.ceil(len(files) / n_slots) + 1)]
+    nomes, usados = [], set()
+    for name in files:
+        base = os.path.splitext(name)[0]
+        nome, n = f"{base}_polaroid.jpg", 1
+        while nome.lower() in usados:  # o Windows nao diferencia maiuscula
+            n += 1
+            nome = f"{base}_polaroid_{n}.jpg"
+        usados.add(nome.lower())
+        nomes.append(nome)
+    return nomes
+
+
+def arquivos_repetidos(existentes, nomes):
+    """Separa o que ja existe na pasta de saida: os arquivos que seriam
+    substituidos e quantas fotos/folhas de outra vez ficariam misturadas."""
+    novos = {n.lower() for n in nomes}
+    repetidos = [f for f in sorted(existentes) if f.lower() in novos]
+    antigos = re.compile(r"(folha_\d{3,}|.*_polaroid(_\d+)?)\.jpg$", re.IGNORECASE)
+    outros = [f for f in existentes if f.lower() not in novos and antigos.match(f)]
+    return repetidos, len(outros)
+
+
+def nome_subpasta(existentes, in_d):
+    """Nome livre pra subpasta: o da pasta das fotos (Maria, Maria_2, ...)."""
+    base = os.path.basename(os.path.normpath(in_d)).strip(" .:\\/") or "lote"
+    usados = {f.lower() for f in existentes}
+    nome, n = base, 1
+    while nome.lower() in usados:
+        n += 1
+        nome = f"{base}_{n}"
+    return nome
+
+
+def mesma_pasta(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def erro_pasta_saida(out_d, criar=False):
+    """Confere se da' pra gravar na pasta de saida: "" se der, ou o aviso.
+    So' cria a pasta com `criar` (na hora de processar)."""
+    try:
+        if criar:
+            os.makedirs(out_d, exist_ok=True)
+        alvo = os.path.abspath(out_d)
+        while not os.path.exists(alvo) and os.path.dirname(alvo) != alvo:
+            alvo = os.path.dirname(alvo)  # ainda nao existe: confere onde ela seria criada
+        if not os.path.isdir(alvo):
+            raise NotADirectoryError(alvo)
+        with tempfile.TemporaryFile(dir=alvo):
+            pass
+    except (OSError, ValueError):
+        return "Não consegui abrir a pasta de saída. Confira se a rede está ligada e se você pode gravar nela."
+    return ""
+
+
 def fast_crop_thumb(image_path, rotate_deg, target_w, target_h, max_dim=170,
                      fit_mode="cover", bg_color=(255, 255, 255)):
     """Versao rapida do fit_photo pra miniaturas: encolhe o alvo pro
@@ -742,6 +845,10 @@ class PolaroidApp:
         self._previa_ocupada = False
         self._previa_pendente = None  # pedido que chegou enquanto outra previa era montada
         self._carregando_mascara = False
+        self._processando = False
+        self._current_margins = None  # margens do modo manual (None = medidas invalidas)
+        self._saida_num = 0  # numero da ultima conferencia da pasta de saida
+        self._campos = {}  # nome do campo -> como conferir e onde mostrar o aviso
 
         self._setup_style()
         self._set_window_icon()
@@ -774,6 +881,7 @@ class PolaroidApp:
         style.configure("TLabelframe.Label", background=BG, foreground=ACCENT_DARK, font=FONT_BOLD)
         style.configure("TLabel", background=BG, foreground=TEXT, font=FONT)
         style.configure("Muted.TLabel", background=BG, foreground=MUTED, font=FONT)
+        style.configure("Erro.TLabel", background=BG, foreground="#B0402C", font=FONT)
         style.configure("Header.TLabel", background=BG, foreground=TEXT, font=FONT_HEADER)
         style.configure("TRadiobutton", background=BG, foreground=TEXT, font=FONT)
         style.configure("TButton", padding=6, font=FONT)
@@ -846,6 +954,8 @@ class PolaroidApp:
         sidebar_canvas.bind("<Enter>", lambda e: sidebar_canvas.bind_all("<MouseWheel>", on_sidebar_wheel))
         sidebar_canvas.bind("<Leave>", lambda e: sidebar_canvas.unbind_all("<MouseWheel>"))
 
+        self.sidebar_canvas, self.sidebar_inner = sidebar_canvas, left_col
+
         right_col = ttk.Frame(body)
         right_col.pack(side="right", fill="both", expand=True, padx=(14, 0))
 
@@ -862,8 +972,13 @@ class PolaroidApp:
         ttk.Button(folders, text="Escolher...", command=self._pick_in).grid(row=1, column=1, padx=(0, 8))
 
         ttk.Label(folders, text="Saida:").grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 0))
-        ttk.Entry(folders, textvariable=self.out_dir).grid(row=3, column=0, sticky="we", padx=(8, 4), pady=(2, 8))
+        self.out_entry = ttk.Entry(folders, textvariable=self.out_dir)
+        self.out_entry.grid(row=3, column=0, sticky="we", padx=(8, 4), pady=(2, 8))
+        self.out_entry.bind("<FocusOut>", lambda e: self._conferir_saida())
         ttk.Button(folders, text="Escolher...", command=self._pick_out).grid(row=3, column=1, padx=(0, 8), pady=(0, 8))
+        self.out_erro = ttk.Label(folders, text="", justify="left", wraplength=250, style="Erro.TLabel")
+        self.out_erro.grid(row=4, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 8))
+        self.out_erro.grid_remove()  # so' aparece quando ha' aviso
 
         # ---- Rotacao manual ----
         rotate_box = ttk.LabelFrame(left_col, text="Rotacao das fotos")
@@ -942,12 +1057,12 @@ class PolaroidApp:
         self.photo_w = tk.StringVar(value="8,77")
         self.photo_h = tk.StringVar(value="8,41")
 
-        self._labeled_entry(sizes, "Moldura - largura", self.total_w, 0)
-        self._labeled_entry(sizes, "Moldura - altura", self.total_h, 1)
-        self._labeled_entry(sizes, "Foto - largura", self.photo_w, 2)
-        self._labeled_entry(sizes, "Foto - altura", self.photo_h, 3)
+        self._labeled_entry(sizes, "Moldura - largura", self.total_w, 0, "manual", erro_medida)
+        self._labeled_entry(sizes, "Moldura - altura", self.total_h, 1, "manual", erro_medida)
+        self._labeled_entry(sizes, "Foto - largura", self.photo_w, 2, "manual", erro_medida)
+        self._labeled_entry(sizes, "Foto - altura", self.photo_h, 3, "manual", erro_medida)
         ttk.Label(sizes, text=f"Resolucao: sempre {EXPORT_DPI} dpi na exportacao",
-                  style="Muted.TLabel").grid(row=4, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 6))
+                  style="Muted.TLabel").grid(row=30, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 6))
 
         thick = ttk.LabelFrame(self.manual_frame, text="Lado da borda grossa (estilo polaroid)")
         thick.pack(fill="x", **pad)
@@ -1037,22 +1152,25 @@ class PolaroidApp:
         self.grid_gap = tk.StringVar(value="0")
         self.grid_margin = tk.StringVar(value="0")
 
-        self._labeled_entry(grid_sizes, "Folha - largura", self.grid_sheet_w, 0)
-        self._labeled_entry(grid_sizes, "Folha - altura", self.grid_sheet_h, 1)
-        self._labeled_entry(grid_sizes, "Colunas", self.grid_cols, 2)
-        self._labeled_entry(grid_sizes, "Linhas", self.grid_rows, 3)
-        self._labeled_entry(grid_sizes, "Foto - largura", self.grid_photo_w, 4)
-        self._labeled_entry(grid_sizes, "Foto - altura", self.grid_photo_h, 5)
-        self._labeled_entry(grid_sizes, "Borda por foto", self.grid_border, 6)
-        self._labeled_entry(grid_sizes, "Espaco entre fotos", self.grid_gap, 7)
-        self._labeled_entry(grid_sizes, "Margem nos cantos", self.grid_margin, 8)
+        def pode_zero(text):
+            return erro_medida(text, minimo_zero=True)
+
+        self._labeled_entry(grid_sizes, "Folha - largura", self.grid_sheet_w, 0, "grid", erro_medida)
+        self._labeled_entry(grid_sizes, "Folha - altura", self.grid_sheet_h, 1, "grid", erro_medida)
+        self._labeled_entry(grid_sizes, "Colunas", self.grid_cols, 2, "grid", erro_inteiro)
+        self._labeled_entry(grid_sizes, "Linhas", self.grid_rows, 3, "grid", erro_inteiro)
+        self._labeled_entry(grid_sizes, "Foto - largura", self.grid_photo_w, 4, "grid", erro_medida)
+        self._labeled_entry(grid_sizes, "Foto - altura", self.grid_photo_h, 5, "grid", erro_medida)
+        self._labeled_entry(grid_sizes, "Borda por foto", self.grid_border, 6, "grid", pode_zero)
+        self._labeled_entry(grid_sizes, "Espaco entre fotos", self.grid_gap, 7, "grid", pode_zero)
+        self._labeled_entry(grid_sizes, "Margem nos cantos", self.grid_margin, 8, "grid", pode_zero)
         ttk.Label(grid_sizes, text="Margem nos cantos > 0 encosta as fotos nos cantos\nda folha e o espaco vira vao no meio (ignora o\nespaco entre fotos). 0 = fotos centralizadas.",
-                  justify="left", style="Muted.TLabel").grid(row=9, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 4))
+                  justify="left", style="Muted.TLabel").grid(row=30, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 4))
         ttk.Label(grid_sizes, text=f"Resolucao: sempre {EXPORT_DPI} dpi na exportacao",
-                  style="Muted.TLabel").grid(row=10, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 6))
+                  style="Muted.TLabel").grid(row=31, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 6))
 
         self.grid_info_label = ttk.Label(grid_sizes, text="", justify="left", style="Muted.TLabel", wraplength=260)
-        self.grid_info_label.grid(row=11, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 8))
+        self.grid_info_label.grid(row=32, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 8))
 
         # ---- Linha de corte (o "risco" que marca onde cada foto termina) ----
         guide_box = ttk.LabelFrame(self.grid_frame, text="Linha de corte")
@@ -1067,7 +1185,11 @@ class PolaroidApp:
         guide_width_row = ttk.Frame(guide_box)
         guide_width_row.pack(anchor="w", padx=8, pady=(0, 4))
         ttk.Label(guide_width_row, text="Espessura (cm):").pack(side="left", padx=(0, 6))
-        ttk.Entry(guide_width_row, textvariable=self.grid_guide_width, width=8).pack(side="left")
+        guide_width_entry = ttk.Entry(guide_width_row, textvariable=self.grid_guide_width, width=8)
+        guide_width_entry.pack(side="left")
+        guide_width_erro = ttk.Label(guide_width_row, text="", style="Erro.TLabel", wraplength=110, justify="left")
+        guide_width_erro.pack(side="left", padx=(6, 0))
+        self._registrar_campo("grid", guide_width_entry, self.grid_guide_width, guide_width_erro, pode_zero)
 
         self.grid_guide_color = "#999999"
         guide_color_row = ttk.Frame(guide_box)
@@ -1175,9 +1297,112 @@ class PolaroidApp:
         )
         self.log_text.pack(fill="both", expand=True, padx=1, pady=1)
 
-    def _labeled_entry(self, parent, label, var, row):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
-        ttk.Entry(parent, textvariable=var, width=10).grid(row=row, column=1, sticky="w", padx=8, pady=3)
+    def _labeled_entry(self, parent, label, var, row, modo, conferir):
+        # cada campo usa duas linhas da tabela: a do campo e, logo embaixo, a do aviso
+        ttk.Label(parent, text=label).grid(row=row * 2, column=0, sticky="w", padx=8, pady=3)
+        entry = ttk.Entry(parent, textvariable=var, width=10)
+        entry.grid(row=row * 2, column=1, sticky="w", padx=8, pady=3)
+        aviso = ttk.Label(parent, text="", style="Erro.TLabel", wraplength=260, justify="left")
+        aviso.grid(row=row * 2 + 1, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 3))
+        aviso.grid_remove()  # so' ocupa espaco quando ha' erro
+        self._registrar_campo(modo, entry, var, aviso, conferir)
+
+    # ------------------------------------------- conferencia dos campos ----
+    def _registrar_campo(self, modo, entry, var, aviso, conferir):
+        campo = dict(modo=modo, entry=entry, var=var, aviso=aviso, conferir=conferir, erro="")
+        self._campos[str(var)] = campo
+        entry.bind("<FocusOut>", lambda e: self._conferir_campo(campo))
+        # corrigiu? o aviso some na hora, sem esperar sair do campo
+        var.trace_add("write", lambda *a: campo["erro"] and self._conferir_campo(campo))
+
+    def _conferir_campo(self, campo):
+        """Confere um campo e mostra (ou apaga) o aviso ao lado dele."""
+        campo["erro"] = campo["conferir"](campo["var"].get())
+        campo["aviso"].configure(text=campo["erro"])
+        if campo["aviso"].winfo_manager() != "pack":
+            if campo["erro"]:
+                campo["aviso"].grid()
+            else:
+                campo["aviso"].grid_remove()
+        return not campo["erro"]
+
+    def _conferir_medidas(self):
+        """Confere todos os campos do tipo de moldura em uso; com erro, leva o
+        cursor ao primeiro campo errado e devolve False."""
+        errados = [c for c in self._campos.values()
+                   if c["modo"] == self.mode.get() and not self._conferir_campo(c)]
+        if errados:
+            self._mostrar_campo(errados[0]["entry"])
+            return False
+        return True
+
+    def _mostrar_campo(self, entry):
+        """Rola a coluna ate o campo e poe o cursor nele."""
+        self.root.update_idletasks()
+        altura = max(1, self.sidebar_inner.winfo_height())
+        y = entry.winfo_rooty() - self.sidebar_inner.winfo_rooty()
+        self.sidebar_canvas.yview_moveto(max(0, y - 60) / altura)
+        entry.focus_set()
+
+    def _conferir_saida(self):
+        """Confere a pasta de saida em segundo plano (pasta de rede desligada
+        demora a responder) e mostra o aviso embaixo do campo."""
+        self._saida_num += 1
+        out_d = self.out_dir.get().strip()
+        if not out_d:
+            self._mostrar_aviso_saida(self._saida_num, "")
+            return
+        self._em_segundo_plano(self._conferir_saida_worker, self._saida_num, self.in_dir.get(), out_d)
+
+    def _conferir_saida_worker(self, num, in_d, out_d):
+        aviso = erro_pasta_saida(out_d)
+        if not aviso and in_d and mesma_pasta(in_d, out_d):
+            aviso = "É a mesma pasta da entrada. Escolha outra, para as fotos prontas não virarem fotos de entrada."
+        self.log_queue.put(("saida", num, aviso))
+
+    def _mostrar_aviso_saida(self, num, aviso):
+        if num != self._saida_num:
+            return
+        self.out_erro.configure(text=aviso)
+        if aviso:
+            self.out_erro.grid()
+        else:
+            self.out_erro.grid_remove()
+
+    def _perguntar(self, titulo, texto, opcoes):
+        """Pergunta com botoes proprios (o messagebox so' tem Sim/Nao).
+        `opcoes`: lista de (valor, texto do botao); a primeira ja vem com o
+        foco. Fechar a janela ou apertar Esc devolve None."""
+        janela = tk.Toplevel(self.root)
+        janela.title(titulo)
+        janela.configure(bg=BG)
+        janela.resizable(False, False)
+        janela.transient(self.root)
+        resposta = [None]
+
+        def responder(valor):
+            resposta[0] = valor
+            janela.destroy()
+
+        ttk.Label(janela, text=texto, justify="left", wraplength=420).pack(padx=16, pady=(16, 12), anchor="w")
+        linha = ttk.Frame(janela)
+        linha.pack(padx=16, pady=(0, 16), anchor="e")
+        botoes = []
+        for valor, rotulo in opcoes:
+            btn = ttk.Button(linha, text=rotulo, command=lambda v=valor: responder(v))
+            btn.bind("<Return>", lambda e, v=valor: responder(v))
+            btn.pack(side="left", padx=(6, 0))
+            botoes.append(btn)
+        janela.bind("<Escape>", lambda e: responder(None))
+        janela.protocol("WM_DELETE_WINDOW", lambda: responder(None))
+        janela.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - janela.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - janela.winfo_reqheight()) // 3
+        janela.geometry(f"+{max(0, x)}+{max(0, y)}")
+        janela.grab_set()
+        botoes[0].focus_set()
+        self.root.wait_window(janela)
+        return resposta[0]
 
     # ------------------------------------------------------- helpers ----
     def _pick_in(self):
@@ -1185,12 +1410,14 @@ class PolaroidApp:
         if d:
             self.in_dir.set(d)
             self.photo_rotations = {}
+            self._conferir_saida()
             self._recalc(preview=True, rebuild_gallery=True)
 
     def _pick_out(self):
         d = filedialog.askdirectory(title="Pasta de saida")
         if d:
             self.out_dir.set(d)
+            self._conferir_saida()
 
     def _pick_color(self):
         rgb, hex_color = colorchooser.askcolor(color=self.bg_color, title="Cor da borda")
@@ -1246,7 +1473,7 @@ class PolaroidApp:
                     i, total = payload
                     self.progress.configure(maximum=total, value=i)
                 elif kind == "done":
-                    self.process_btn.configure(state="normal")
+                    self._liberar_processar()
                     messagebox.showinfo("Concluido", payload[0])
                 elif kind == "gallery_thumb":
                     name, pil_img = payload
@@ -1266,6 +1493,11 @@ class PolaroidApp:
                     self._foto_girada(*payload)
                 elif kind == "previa":
                     self._previa_pronta(*payload)
+                elif kind == "saida":
+                    self._mostrar_aviso_saida(*payload)
+                elif kind == "conferido":
+                    # depois deste turno: as perguntas nao podem segurar a fila
+                    self.root.after_idle(self._lote_conferido, *payload)
                 elif kind == "mascara":
                     self._mascara_lida(*payload)
         except queue.Empty:
@@ -1410,9 +1642,16 @@ class PolaroidApp:
             self._apply_mask_marks()
         self._recalc(preview=True)
 
+    def _campos_validos(self):
+        """So' confere (sem mostrar aviso: a pessoa pode estar digitando)."""
+        return not any(c["conferir"](c["var"].get()) for c in self._campos.values()
+                       if c["modo"] == self.mode.get())
+
     def _read_grid_sizes(self):
         sheet_w = parse_float(self.grid_sheet_w.get())
         sheet_h = parse_float(self.grid_sheet_h.get())
+        if erro_inteiro(self.grid_cols.get()) or erro_inteiro(self.grid_rows.get()):
+            raise ValueError("Colunas e linhas precisam ser numeros inteiros.")
         cols = int(parse_float(self.grid_cols.get()))
         rows = int(parse_float(self.grid_rows.get()))
         photo_w = parse_float(self.grid_photo_w.get())
@@ -1424,10 +1663,12 @@ class PolaroidApp:
         return sheet_w, sheet_h, cols, rows, photo_w, photo_h, border, gap, dpi, guide_width
 
     def _rebuild_grid_mask(self):
-        try:
-            sheet_w, sheet_h, cols, rows, photo_w, photo_h, border, gap, dpi, guide_width = self._read_grid_sizes()
-        except ValueError:
+        if not self._campos_validos():
+            # nunca segue com a ultima medida valida: sem medida, sem grade
+            self.mask_data = None
+            self.grid_info_label.configure(text="Confira as medidas acima.", style="Erro.TLabel")
             return
+        sheet_w, sheet_h, cols, rows, photo_w, photo_h, border, gap, dpi, guide_width = self._read_grid_sizes()
         if cols * rows == 2 and cols < rows:
             # regra: uma grade CONFIGURADA de proposito com 2 fotos e'
             # sempre lado a lado (lateral) -- se o usuario configurou 1x2,
@@ -1444,12 +1685,13 @@ class PolaroidApp:
             )
         except ValueError as e:
             self.mask_data = None
-            self.grid_info_label.configure(text=str(e))
+            self.grid_info_label.configure(text=str(e), style="Erro.TLabel")
             return
 
         n_slots = len(self.mask_data["slots"])
         eff_cols, eff_rows = self.mask_data["cols"], self.mask_data["rows"]
         self.grid_info_label.configure(
+            style="Muted.TLabel",
             text=(
                 f"Folha: {sheet_w:.2f}x{sheet_h:.2f}cm ({dpi:.0f} dpi)\n"
                 f"{n_slots} fotos por folha ({eff_cols}x{eff_rows})"
@@ -1466,9 +1708,11 @@ class PolaroidApp:
         return total_w, total_h, photo_w, photo_h, dpi
 
     def _params_manual(self):
-        """Medidas do modo manual em pixels (ValueError/AttributeError se
-        ainda nao houver medidas validas)."""
+        """Medidas do modo manual em pixels (ValueError se nao houver medidas
+        validas)."""
         total_w, total_h, photo_w, photo_h, dpi = self._read_sizes()
+        if self._current_margins is None:
+            raise ValueError("Confira as medidas.")
         left, top, right, bottom = self._current_margins
         return dict(
             total_w_px=cm_to_px(total_w, dpi),
@@ -1500,10 +1744,11 @@ class PolaroidApp:
                 self._build_gallery()
             return
 
-        try:
-            total_w, total_h, photo_w, photo_h, dpi = self._read_sizes()
-        except ValueError:
+        self._current_margins = None  # so' volta a valer com as medidas certas
+        if not self._campos_validos():
+            self.margins_label.configure(text="Confira as medidas acima.", style="Erro.TLabel")
             return
+        total_w, total_h, photo_w, photo_h, dpi = self._read_sizes()
 
         diff_w = total_w - photo_w
         diff_h = total_h - photo_h
@@ -1525,10 +1770,11 @@ class PolaroidApp:
                 total_w, total_h, photo_w, photo_h, current
             )
         except ValueError as e:
-            self.margins_label.configure(text=str(e))
+            self.margins_label.configure(text=str(e), style="Erro.TLabel")
             return
 
         self.margins_label.configure(
+            style="Muted.TLabel",
             text=(
                 f"Esq: {left:.2f}cm  Topo: {top:.2f}cm\n"
                 f"Dir: {right:.2f}cm  Baixo: {bottom:.2f}cm"
@@ -1578,7 +1824,7 @@ class PolaroidApp:
         else:
             try:
                 params = self._params_manual()
-            except (ValueError, AttributeError):
+            except ValueError:
                 self._mostrar_estado_previa()
                 return
 
@@ -1641,10 +1887,9 @@ class PolaroidApp:
                 return None
             l, t, r, b = self.mask_data["slots"][0]
             return (r - l, b - t)
-        try:
-            total_w, total_h, photo_w, photo_h, dpi = self._read_sizes()
-        except ValueError:
+        if self._current_margins is None:
             return None
+        total_w, total_h, photo_w, photo_h, dpi = self._read_sizes()
         return (cm_to_px(photo_w, dpi), cm_to_px(photo_h, dpi))
 
     def _build_gallery(self):
@@ -1734,55 +1979,140 @@ class PolaroidApp:
 
     # ---------------------------------------------------- processing ----
     def _start_processing(self):
-        in_d = self.in_dir.get()
-        out_d = self.out_dir.get()
-        if not in_d or not os.path.isdir(in_d):
+        if self._processando:
+            return
+        in_d = self.in_dir.get().strip()
+        out_d = self.out_dir.get().strip()
+        if not in_d:
             messagebox.showerror("Erro", "Escolha uma pasta de entrada valida.")
             return
         if not out_d:
             messagebox.showerror("Erro", "Escolha uma pasta de saida.")
             return
-        os.makedirs(out_d, exist_ok=True)
-
-        files = self._all_files()
-        if not files:
-            messagebox.showwarning("Aviso", "Nenhuma imagem encontrada na pasta de entrada.")
+        if not self._conferir_medidas():
+            messagebox.showerror("Confira as medidas", "Há medida inválida. O aviso está ao lado do campo.")
             return
 
+        lote = dict(in_d=in_d, out_d=out_d, rotations=dict(self.photo_rotations),
+                    rotate_deg=self._read_rotate(), fit_mode=self.fit_mode.get(), bg_color=self.bg_color)
         if self.mode.get() != "manual":
             if self.mode.get() == "mask" and self._carregando_mascara:
                 messagebox.showinfo("Aguarde", "A máscara ainda está sendo carregada.")
                 return
             if self.mask_data is None:
-                messagebox.showerror("Erro", "Carregue uma mascara (ou ajuste a grade) antes de processar.")
+                messagebox.showerror("Erro", self._motivo_sem_mascara())
                 return
-            worker = self._process_worker_mask
-            args = (
-                in_d, out_d, files, self.mask_data, dict(self.photo_rotations),
-                self._read_rotate(), self.fit_mode.get(), self.bg_color,
-            )
+            lote["mask"] = self.mask_data
         else:
             try:
-                params = self._params_manual()
-            except (ValueError, AttributeError):
-                messagebox.showerror("Erro", "Confira as medidas informadas.")
+                lote["params"] = self._params_manual()
+            except ValueError:
+                messagebox.showerror("Confira as medidas", str(self.margins_label.cget("text")))
                 return
-            worker = self._process_worker_manual
-            args = (in_d, out_d, files, params, dict(self.photo_rotations))
 
-        self.process_btn.configure(state="disabled")
-        self.progress.configure(value=0, maximum=len(files))
+        self._processando = True
+        self.process_btn.configure(state="disabled", text="Conferindo as pastas…")
+        self._em_segundo_plano(self._conferir_lote_worker, lote)
 
-        thread = threading.Thread(target=worker, args=args, daemon=True)
-        thread.start()
+    def _motivo_sem_mascara(self):
+        if self.mode.get() == "grid":
+            return str(self.grid_info_label.cget("text"))
+        return "Carregue uma mascara (ou ajuste a grade) antes de processar."
 
-    def _process_worker_manual(self, in_d, out_d, files, params, rotations=None):
-        rotations = rotations or {}
+    def _conferir_lote_worker(self, lote):
+        """Olha as pastas antes de comecar (fora da linha da janela: na rede
+        pode demorar). Nada e' gravado nem apagado aqui."""
+        try:
+            in_d, out_d = lote["in_d"], lote["out_d"]
+            if not os.path.isdir(in_d):
+                self.log_queue.put(("conferido", lote, "Escolha uma pasta de entrada valida."))
+                return
+            lote["files"] = listar_fotos(in_d)
+            if not lote["files"]:
+                self.log_queue.put(("conferido", lote, "Nenhuma imagem encontrada na pasta de entrada."))
+                return
+            erro = erro_pasta_saida(out_d, criar=True)
+            if erro:
+                self.log_queue.put(("conferido", lote, erro))
+                return
+            existentes = os.listdir(out_d)
+            lote["nomes"] = nomes_de_saida(lote["files"], len(lote["mask"]["slots"]) if "mask" in lote else 1)
+            lote["repetidos"], lote["outros"] = arquivos_repetidos(existentes, lote["nomes"])
+            lote["mesma"] = mesma_pasta(in_d, out_d)
+            lote["subpasta"] = nome_subpasta(existentes, in_d)
+            self.log_queue.put(("conferido", lote, ""))
+        except Exception as e:
+            self.log_queue.put(("conferido", lote, f"Não consegui conferir as pastas: {e}"))
+
+    def _lote_conferido(self, lote, erro):
+        if erro:
+            self._liberar_processar()
+            messagebox.showerror("Erro", erro)
+            return
+        if not self._escolher_destino(lote):
+            self._liberar_processar()
+            return
+        self.process_btn.configure(text="Processando…")
+        self.progress.configure(value=0, maximum=len(lote["nomes"]))
+        worker = self._process_worker_mask if "mask" in lote else self._process_worker_manual
+        self._em_segundo_plano(worker, lote)
+
+    def _liberar_processar(self):
+        self._processando = False
+        self.process_btn.configure(state="normal", text="Processar pasta")
+
+    def _escolher_destino(self, lote):
+        """Pergunta o que fazer quando a saida e' a propria entrada ou ja tem
+        arquivos com os mesmos nomes. Nunca substitui sem a pessoa escolher.
+        Devolve False se ela cancelar."""
+        subpasta = ("subpasta", f"Criar subpasta \"{lote['subpasta']}\"")
+        if lote["mesma"]:
+            escolha = self._perguntar(
+                "Mesma pasta",
+                "A pasta de entrada e a de saída são a mesma. As fotos prontas ficariam misturadas com as "
+                "originais e virariam fotos de entrada na próxima vez.",
+                [subpasta, ("seguir", "Usar a mesma pasta"), (None, "Cancelar")],
+            )
+            if escolha == "subpasta":
+                return self._criar_subpasta(lote)
+            if escolha is None:
+                return False
+
+        repetidos = lote["repetidos"]
+        if not repetidos:
+            return True
+        n = len(repetidos)
+        exemplos = ", ".join(repetidos[:3]) + ("..." if n > 3 else "")
+        texto = (f"Já existem {n} arquivos nesta pasta com os nomes que vou gravar ({exemplos})." if n > 1
+                 else f"Já existe 1 arquivo nesta pasta com o nome que vou gravar ({exemplos}).")
+        texto += "\n\nSubstituir apaga os antigos. Não dá para desfazer."
+        if lote["outros"]:
+            texto += f"\nA pasta tem mais {lote['outros']} de outro processamento, que ficariam misturados com os novos."
+        escolha = self._perguntar(
+            "Já existem arquivos nesta pasta", texto,
+            [subpasta, ("substituir", "Substituir"), (None, "Cancelar")],
+        )
+        if escolha == "subpasta":
+            return self._criar_subpasta(lote)
+        return escolha == "substituir"
+
+    def _criar_subpasta(self, lote):
+        destino = os.path.join(lote["out_d"], lote["subpasta"])
+        try:
+            os.mkdir(destino)
+        except OSError as e:
+            messagebox.showerror("Erro", f"Não consegui criar a subpasta {destino}\n{e}")
+            return False
+        lote["out_d"] = destino
+        return True
+
+    def _process_worker_manual(self, lote):
+        in_d, out_d, files, params = lote["in_d"], lote["out_d"], lote["files"], lote["params"]
+        rotations = lote["rotations"]
         ok, failed = 0, 0
-        for i, name in enumerate(files, start=1):
+        for i, (name, nome_final) in enumerate(zip(files, lote["nomes"]), start=1):
             src = os.path.join(in_d, name)
-            base = os.path.splitext(name)[0]
-            dst = os.path.join(out_d, f"{base}_polaroid.jpg")
+            dst = os.path.join(out_d, nome_final)
             try:
                 canvas = make_polaroid(
                     src, params["total_w_px"], params["total_h_px"],
@@ -1800,18 +2130,18 @@ class PolaroidApp:
 
         self.log_queue.put(("done", f"{ok} fotos processadas, {failed} falharam.\nSalvas em: {out_d}"))
 
-    def _process_worker_mask(self, in_d, out_d, files, mask, rotations=None, rotate_deg=0,
-                              fit_mode="cover", bg_color=(255, 255, 255)):
-        rotations = rotations or {}
+    def _process_worker_mask(self, lote):
+        in_d, out_d, files, mask = lote["in_d"], lote["out_d"], lote["files"], lote["mask"]
+        rotations, rotate_deg = lote["rotations"], lote["rotate_deg"]
+        fit_mode, bg_color = lote["fit_mode"], lote["bg_color"]
         dpi = EXPORT_DPI  # todo projeto e' exportado em 300 dpi, sempre (nao usa o dpi do PSD)
         n_slots = len(mask["slots"])
 
         if n_slots == 1:
             ok, failed = 0, 0
-            for i, name in enumerate(files, start=1):
+            for i, (name, nome_final) in enumerate(zip(files, lote["nomes"]), start=1):
                 src = os.path.join(in_d, name)
-                base = os.path.splitext(name)[0]
-                dst = os.path.join(out_d, f"{base}_polaroid.jpg")
+                dst = os.path.join(out_d, nome_final)
                 try:
                     canvas = render_mask([src], mask, rotations.get(name, rotate_deg),
                                           fit_mode=fit_mode, bg_color=bg_color)

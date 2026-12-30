@@ -83,6 +83,10 @@ Na janela:
 1. **Entrada**: pasta com as fotos originais.
 2. **Saída**: pasta onde os polaroids prontos vão ser salvos (mantém as
    originais intactas, cada foto vira `nome_polaroid.jpg`).
+   Se a pasta já tiver arquivos com os mesmos nomes, ou se for a mesma pasta
+   da entrada, o programa pergunta antes: criar subpasta, substituir ou
+   cancelar. Nada é apagado sem perguntar. Duas fotos com o mesmo nome
+   (`foto.jpg` e `foto.png`) saem numeradas (`foto_polaroid_2.jpg`).
 3. **Tipo de moldura**: escolha "Medidas manuais", "Máscara PSD pronta" ou
    "Grade simples".
 
