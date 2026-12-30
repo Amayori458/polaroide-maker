@@ -1395,11 +1395,12 @@ class PolaroidApp:
         self.grid_guide_width = tk.StringVar(value="0")
         guide_width_row = ttk.Frame(guide_box)
         guide_width_row.pack(anchor="w", padx=8, pady=(0, 4))
-        ttk.Label(guide_width_row, text="Espessura (cm):").pack(side="left", padx=(0, 6))
+        ttk.Label(guide_width_row, text="Espessura (cm):").grid(row=0, column=0, padx=(0, 6))
         self.guide_width_entry = ttk.Entry(guide_width_row, textvariable=self.grid_guide_width, width=8)
-        self.guide_width_entry.pack(side="left")
-        guide_width_erro = ttk.Label(guide_width_row, text="", style="Erro.TLabel", wraplength=110, justify="left")
-        guide_width_erro.pack(side="left", padx=(6, 0))
+        self.guide_width_entry.grid(row=0, column=1, sticky="w")
+        guide_width_erro = ttk.Label(guide_width_row, text="", style="Erro.TLabel", wraplength=240, justify="left")
+        guide_width_erro.grid(row=1, column=0, columnspan=2, sticky="w")
+        guide_width_erro.grid_remove()
         self._registrar_campo("grid", self.guide_width_entry, self.grid_guide_width, guide_width_erro, pode_zero)
 
         self.grid_guide_color = "#999999"
@@ -1523,11 +1524,10 @@ class PolaroidApp:
         """Confere um campo e mostra (ou apaga) o aviso ao lado dele."""
         campo["erro"] = campo["conferir"](campo["var"].get())
         campo["aviso"].configure(text=campo["erro"])
-        if campo["aviso"].winfo_manager() != "pack":
-            if campo["erro"]:
-                campo["aviso"].grid()
-            else:
-                campo["aviso"].grid_remove()
+        if campo["erro"]:
+            campo["aviso"].grid()
+        else:
+            campo["aviso"].grid_remove()
         return not campo["erro"]
 
     def _conferir_medidas(self):
